@@ -48,6 +48,7 @@ import {
   faImages,
   faTrash,
 } from "@fortawesome/free-solid-svg-icons";
+import { FavoriteIcon } from "src/components/Shared/FavoriteIcon";
 import { RatingSystem } from "src/components/Shared/Rating/RatingSystem";
 import { DeleteImagesDialog } from "src/components/Images/DeleteImagesDialog";
 import { useDebounce } from "../debounce";
@@ -657,6 +658,20 @@ export const LightboxComponent: React.FC<IProps> = ({
     }
   }
 
+  function setFavorite(v: boolean) {
+    if (isSwitchingPageRef.current) return;
+    if (currentImageId) {
+      updateImage({
+        variables: {
+          input: {
+            id: currentImageId,
+            favorite: v,
+          },
+        },
+      });
+    }
+  }
+
   // Rating shortcuts ("r" then digit(s)) via the lightbox-scoped Mousetrap
   // instance, reusing the same hook as the scene/image detail pages.
   // Disabled while the delete dialog is open so it can't change the image
@@ -995,6 +1010,12 @@ export const LightboxComponent: React.FC<IProps> = ({
                 {renderOptionsForm()}
               </InputGroup>
             </div>
+            {currentImage?.id && (
+              <FavoriteIcon
+                favorite={currentImage?.favorite ?? false}
+                onToggleFavorite={(v) => setFavorite(v)}
+              />
+            )}
             {slideshowEnabled && (
               <Button
                 variant="link"

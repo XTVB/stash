@@ -61,6 +61,7 @@ type sceneRow struct {
 	// expressed as 1-100
 	Rating       null.Int  `db:"rating"`
 	Organized    bool      `db:"organized"`
+	Favorite     bool      `db:"favorite"`
 	StudioID     null.Int  `db:"studio_id,omitempty"`
 	CreatedAt    Timestamp `db:"created_at"`
 	UpdatedAt    Timestamp `db:"updated_at"`
@@ -83,6 +84,7 @@ func (r *sceneRow) fromScene(o models.Scene) {
 	r.ProductionDatePrecision = datePrecisionFromDatePtr(o.ProductionDate)
 	r.Rating = intFromPtr(o.Rating)
 	r.Organized = o.Organized
+	r.Favorite = o.Favorite
 	r.StudioID = intFromPtr(o.StudioID)
 	r.CreatedAt = Timestamp{Timestamp: o.CreatedAt}
 	r.UpdatedAt = Timestamp{Timestamp: o.UpdatedAt}
@@ -110,6 +112,7 @@ func (r *sceneQueryRow) resolve() *models.Scene {
 		ProductionDate: r.ProductionDate.DatePtr(r.ProductionDatePrecision),
 		Rating:         nullIntPtr(r.Rating),
 		Organized:      r.Organized,
+		Favorite:       r.Favorite,
 		StudioID:       nullIntPtr(r.StudioID),
 
 		PrimaryFileID: nullIntFileIDPtr(r.PrimaryFileID),
@@ -143,6 +146,7 @@ func (r *sceneRowRecord) fromPartial(o models.ScenePartial) {
 	r.setNullDate("production_date", "production_date_precision", o.ProductionDate)
 	r.setNullInt("rating", o.Rating)
 	r.setBool("organized", o.Organized)
+	r.setBool("favorite", o.Favorite)
 	r.setNullInt("studio_id", o.StudioID)
 	r.setTimestamp("created_at", o.CreatedAt)
 	r.setTimestamp("updated_at", o.UpdatedAt)
