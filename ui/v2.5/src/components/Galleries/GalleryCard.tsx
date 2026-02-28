@@ -18,6 +18,8 @@ import {
 } from "@fortawesome/free-solid-svg-icons";
 import { galleryTitle } from "src/core/galleries";
 import { StudioOverlay } from "../Shared/GridCard/StudioOverlay";
+import { FavoriteIcon } from "../Shared/FavoriteIcon";
+import { useGalleryUpdate } from "src/core/StashService";
 import { GalleryPreviewScrubber } from "./GalleryPreviewScrubber";
 import cx from "classnames";
 import { PatchComponent } from "src/patch";
@@ -206,14 +208,41 @@ const GalleryCardDetails = React.memo(
 
 const GalleryCardOverlays = React.memo(
   PatchComponent("GalleryCard.Overlays", (props: IGalleryCardProps) => {
+    const [updateGallery] = useGalleryUpdate();
+
     const ret = useMemo(() => {
+      function onToggleFavorite(v: boolean) {
+        updateGallery({
+          variables: {
+            input: {
+              id: props.gallery.id,
+              favorite: v,
+            },
+          },
+        });
+      }
+
       return (
-        <StudioOverlay
-          studio={props.gallery.studio}
-          disabled={props.selecting}
-        />
+        <>
+          <FavoriteIcon
+            favorite={props.gallery.favorite}
+            onToggleFavorite={onToggleFavorite}
+            size="2x"
+            className="hide-not-favorite"
+          />
+          <StudioOverlay
+            studio={props.gallery.studio}
+            disabled={props.selecting}
+          />
+        </>
       );
-    }, [props.gallery.studio, props.selecting]);
+    }, [
+      updateGallery,
+      props.gallery.id,
+      props.gallery.favorite,
+      props.gallery.studio,
+      props.selecting,
+    ]);
 
     return ret;
   })

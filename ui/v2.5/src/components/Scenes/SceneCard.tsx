@@ -27,6 +27,8 @@ import { objectPath, objectTitle } from "src/core/files";
 import { PreviewScrubber } from "./PreviewScrubber";
 import { PatchComponent } from "src/patch";
 import { StudioOverlay } from "../Shared/GridCard/StudioOverlay";
+import { FavoriteIcon } from "../Shared/FavoriteIcon";
+import { useSceneUpdate } from "src/core/StashService";
 import { GroupTag } from "../Groups/GroupTag";
 import { FileSize } from "../Shared/FileSize";
 import { OCounterButton } from "../Shared/CountButton";
@@ -346,11 +348,41 @@ const SceneCardDetails = React.memo(
 
 const SceneCardOverlays = React.memo(
   PatchComponent("SceneCard.Overlays", (props: ISceneCardProps) => {
+    const [updateScene] = useSceneUpdate();
+
     const ret = useMemo(() => {
+      function onToggleFavorite(v: boolean) {
+        updateScene({
+          variables: {
+            input: {
+              id: props.scene.id,
+              favorite: v,
+            },
+          },
+        });
+      }
+
       return (
-        <StudioOverlay studio={props.scene.studio} disabled={props.selecting} />
+        <>
+          <FavoriteIcon
+            favorite={props.scene.favorite}
+            onToggleFavorite={onToggleFavorite}
+            size="2x"
+            className="hide-not-favorite"
+          />
+          <StudioOverlay
+            studio={props.scene.studio}
+            disabled={props.selecting}
+          />
+        </>
       );
-    }, [props.scene.studio, props.selecting]);
+    }, [
+      updateScene,
+      props.scene.id,
+      props.scene.favorite,
+      props.scene.studio,
+      props.selecting,
+    ]);
 
     return ret;
   })
