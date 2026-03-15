@@ -1,12 +1,10 @@
-import React, { useState } from "react";
-import { Tab, Tabs, Dropdown } from "react-bootstrap";
+import React from "react";
+import { Tab } from "react-bootstrap";
 import { useRouteMatch } from "react-router-dom";
 import { Helmet } from "react-helmet";
-import { FormattedMessage, useIntl } from "react-intl";
+import { useIntl } from "react-intl";
 import { useTitleProps } from "src/hooks/title";
-import { useTabKey } from "src/components/Shared/DetailsPage/Tabs";
-import { Icon } from "src/components/Shared/Icon";
-import { faCog } from "@fortawesome/free-solid-svg-icons";
+import { useTabKey, StashTabs } from "src/components/Shared/DetailsPage/Tabs";
 import { FilteredSceneList } from "src/components/Scenes/SceneList";
 import { FilteredImageList } from "src/components/Images/ImageList";
 import { FilteredGalleryList } from "src/components/Galleries/GalleryList";
@@ -25,23 +23,15 @@ import {
 } from "src/models/list-filter/criteria/favorite";
 
 const validTabs = ["scenes", "images", "galleries", "performers"] as const;
-type FavTab = (typeof validTabs)[number];
-const STORAGE_KEY = "favourites.defaultTab";
-
-function getDefaultTab(): FavTab {
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (stored && (validTabs as readonly string[]).includes(stored)) {
-    return stored as FavTab;
-  }
-  return "images";
-}
 
 function makeFavoriteFilterHook(
   CriterionClass: new () => { value: string },
   optionObj: { type: string }
 ) {
   return (filter: ListFilterModel) => {
-    if (!filter.criteria.find((c) => c.criterionOption.type === optionObj.type)) {
+    if (
+      !filter.criteria.find((c) => c.criterionOption.type === optionObj.type)
+    ) {
       const c = new CriterionClass() as any;
       c.value = "true";
       filter.criteria.push(c);
@@ -69,83 +59,34 @@ const performerFavoriteHook = makeFavoriteFilterHook(
 
 const FavouriteTabs: React.FC<{ tabKey?: string }> = ({ tabKey }) => {
   const intl = useIntl();
-  const [showSettings, setShowSettings] = useState(false);
 
-  const { setTabKey } = useTabKey({
+  const { activeTabKey, tabsProps } = useTabKey({
     tabKey,
     validTabs,
-    defaultTabKey: getDefaultTab(),
+    defaultTabKey: "images",
     baseURL: "/favourites",
   });
 
   return (
-    <>
-      <div className="d-flex align-items-center mb-3">
-        <h2 className="m-0">
-          <FormattedMessage id="favourites" />
-        </h2>
-        <Dropdown
-          show={showSettings}
-          onToggle={(isOpen) => setShowSettings(isOpen)}
-          className="ml-2"
-        >
-          <Dropdown.Toggle
-            variant="secondary"
-            size="sm"
-            id="favourites-settings"
-          >
-            <Icon icon={faCog} />
-          </Dropdown.Toggle>
-          <Dropdown.Menu>
-            <Dropdown.Header>
-              <FormattedMessage
-                id="default_tab"
-                defaultMessage="Default Tab"
-              />
-            </Dropdown.Header>
-            {validTabs.map((tab) => (
-              <Dropdown.Item
-                key={tab}
-                active={getDefaultTab() === tab}
-                onClick={() => {
-                  localStorage.setItem(STORAGE_KEY, tab);
-                  setShowSettings(false);
-                }}
-              >
-                <FormattedMessage id={tab} />
-              </Dropdown.Item>
-            ))}
-          </Dropdown.Menu>
-        </Dropdown>
-      </div>
-      <Tabs
-      id="favourites-tabs"
-      mountOnEnter
-      unmountOnExit
-      activeKey={tabKey}
-      onSelect={setTabKey}
-    >
+    <StashTabs id="favourites-tabs" mountOnEnter unmountOnExit {...tabsProps}>
       <Tab eventKey="scenes" title={intl.formatMessage({ id: "scenes" })}>
         <FilteredSceneList
           filterHook={sceneFavoriteHook}
-          alterQuery={tabKey === "scenes"}
+          alterQuery={activeTabKey === "scenes"}
           view={View.FavouriteScenes}
         />
       </Tab>
       <Tab eventKey="images" title={intl.formatMessage({ id: "images" })}>
         <FilteredImageList
           filterHook={imageFavoriteHook}
-          alterQuery={tabKey === "images"}
+          alterQuery={activeTabKey === "images"}
           view={View.FavouriteImages}
         />
       </Tab>
-      <Tab
-        eventKey="galleries"
-        title={intl.formatMessage({ id: "galleries" })}
-      >
+      <Tab eventKey="galleries" title={intl.formatMessage({ id: "galleries" })}>
         <FilteredGalleryList
           filterHook={galleryFavoriteHook}
-          alterQuery={tabKey === "galleries"}
+          alterQuery={activeTabKey === "galleries"}
           view={View.FavouriteGalleries}
         />
       </Tab>
@@ -155,12 +96,11 @@ const FavouriteTabs: React.FC<{ tabKey?: string }> = ({ tabKey }) => {
       >
         <FilteredPerformerList
           filterHook={performerFavoriteHook}
-          alterQuery={tabKey === "performers"}
+          alterQuery={activeTabKey === "performers"}
           view={View.FavouritePerformers}
         />
       </Tab>
-    </Tabs>
-    </>
+    </StashTabs>
   );
 };
 
@@ -170,9 +110,11 @@ const Favourites: React.FC = () => {
   const tabKey = match?.params.tab;
 
   return (
-    <div className="favourites-page">
-      <Helmet {...titleProps} />
-      <FavouriteTabs tabKey={tabKey} />
+    <div className="row">
+      <div className="detail-body">
+        <Helmet {...titleProps} />
+        <FavouriteTabs tabKey={tabKey} />
+      </div>
     </div>
   );
 };

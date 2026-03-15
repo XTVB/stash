@@ -38,8 +38,9 @@ import { LightboxLink } from "src/hooks/Lightbox/LightboxLink";
 import {
   TabTitleCounter,
   useTabKey,
+  StashTabs,
 } from "src/components/Shared/DetailsPage/Tabs";
-import { Button, Tab, Tabs } from "react-bootstrap";
+import { Button, Tab } from "react-bootstrap";
 import { GroupSubGroupsPanel } from "./GroupSubGroupsPanel";
 import { GroupPerformersPanel } from "./GroupPerformersPanel";
 import { Icon } from "src/components/Shared/Icon";
@@ -76,21 +77,20 @@ const GroupTabs: React.FC<{
     return "scenes";
   }, [sceneCount, performerCount, groupCount]);
 
-  const { activeTabKey, setTabKey } = useTabKey({
+  const { activeTabKey, tabsProps } = useTabKey({
     tabKey,
     validTabs,
     defaultTabKey: populatedDefaultTab,
     baseURL: `/groups/${group.id}`,
+    tabCounts: {
+      scenes: sceneCount,
+      performers: performerCount,
+      subgroups: groupCount,
+    },
   });
 
   return (
-    <Tabs
-      id="group-tabs"
-      mountOnEnter
-      unmountOnExit
-      activeKey={activeTabKey}
-      onSelect={setTabKey}
-    >
+    <StashTabs id="group-tabs" mountOnEnter unmountOnExit {...tabsProps}>
       <Tab
         eventKey="scenes"
         title={
@@ -133,7 +133,7 @@ const GroupTabs: React.FC<{
           group={group}
         />
       </Tab>
-    </Tabs>
+    </StashTabs>
   );
 };
 
