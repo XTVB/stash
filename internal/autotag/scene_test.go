@@ -205,10 +205,11 @@ func TestScenePerformers(t *testing.T) {
 
 				return scenePartialsEqual(got, expected)
 			})
-			db.Scene.On("UpdatePartial", testCtx, sceneID, matchPartial).Return(nil, nil).Once()
+			db.Scene.On("UpdatePartial", mock.Anything, sceneID, matchPartial).Return(nil, nil).Once()
 		}
 
-		err := ScenePerformers(testCtx, &scene, db.Scene, db.Performer, nil)
+		tagger := &Tagger{TxnManager: db, Cache: nil}
+		err := tagger.ScenePerformersAtPath(testCtx, &scene, db.Scene, db.Performer)
 
 		assert.Nil(err)
 		db.AssertExpectations(t)
@@ -248,7 +249,7 @@ func TestSceneStudios(t *testing.T) {
 
 				return scenePartialsEqual(got, expected)
 			})
-			db.Scene.On("UpdatePartial", testCtx, sceneID, matchPartial).Return(nil, nil).Once()
+			db.Scene.On("UpdatePartial", mock.Anything, sceneID, matchPartial).Return(nil, nil).Once()
 		}
 
 		db.Scene.On("GetLockedFields", testCtx, sceneID).Return(nil, nil).Once()
@@ -257,7 +258,8 @@ func TestSceneStudios(t *testing.T) {
 			ID:   sceneID,
 			Path: test.Path,
 		}
-		err := SceneStudios(testCtx, &scene, db.Scene, db.Studio, nil)
+		tagger := &Tagger{TxnManager: db, Cache: nil}
+		err := tagger.SceneStudiosAtPath(testCtx, &scene, db.Scene, db.Studio)
 
 		assert.Nil(err)
 		db.AssertExpectations(t)
@@ -298,7 +300,7 @@ func TestSceneStudios(t *testing.T) {
 		Path:         "/" + studioName + "/file" + sceneExt,
 		LockedFields: models.NewRelatedValues([]models.SceneLockableField{models.SceneLockableFieldStudio}),
 	}
-	assert.Nil(SceneStudios(testCtx, &lockedScene, db.Scene, db.Studio, nil))
+	assert.Nil((&Tagger{TxnManager: db}).SceneStudiosAtPath(testCtx, &lockedScene, db.Scene, db.Studio))
 	db.Scene.AssertNotCalled(t, "UpdatePartial", mock.Anything, mock.Anything, mock.Anything)
 }
 
@@ -336,7 +338,7 @@ func TestSceneTags(t *testing.T) {
 
 				return scenePartialsEqual(got, expected)
 			})
-			db.Scene.On("UpdatePartial", testCtx, sceneID, matchPartial).Return(nil, nil).Once()
+			db.Scene.On("UpdatePartial", mock.Anything, sceneID, matchPartial).Return(nil, nil).Once()
 		}
 
 		scene := models.Scene{
@@ -345,7 +347,8 @@ func TestSceneTags(t *testing.T) {
 			TagIDs:       models.NewRelatedIDs([]int{}),
 			LockedFields: models.NewRelatedValues([]models.SceneLockableField{}),
 		}
-		err := SceneTags(testCtx, &scene, db.Scene, db.Tag, nil)
+		tagger := &Tagger{TxnManager: db, Cache: nil}
+		err := tagger.SceneTagsAtPath(testCtx, &scene, db.Scene, db.Tag)
 
 		assert.Nil(err)
 		db.AssertExpectations(t)
@@ -392,7 +395,7 @@ func TestSceneLockedPerformersTags(t *testing.T) {
 		LockedFields: models.NewRelatedValues([]models.SceneLockableField{models.SceneLockableFieldPerformers, models.SceneLockableFieldTags}),
 	}
 
-	assert.Nil(t, ScenePerformers(testCtx, &s, db.Scene, db.Performer, nil))
-	assert.Nil(t, SceneTags(testCtx, &s, db.Scene, db.Tag, nil))
+	assert.Nil(t, (&Tagger{TxnManager: db}).ScenePerformersAtPath(testCtx, &s, db.Scene, db.Performer))
+	assert.Nil(t, (&Tagger{TxnManager: db}).SceneTagsAtPath(testCtx, &s, db.Scene, db.Tag))
 	db.Scene.AssertNotCalled(t, "UpdatePartial", mock.Anything, mock.Anything, mock.Anything)
 }
