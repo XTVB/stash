@@ -11,7 +11,10 @@ import { useConfigurationContext } from "src/hooks/Config";
 import { useAutoTagTrigger } from "src/hooks/useAutoTagTrigger";
 import { IdentifyDialog } from "../../Dialogs/IdentifyDialog/IdentifyDialog";
 import * as GQL from "src/core/generated-graphql";
-import { DirectorySelectionDialog } from "./DirectorySelectionDialog";
+import {
+  DirectorySelectionDialog,
+  DirectorySelectionMode,
+} from "./DirectorySelectionDialog";
 import { ScanOptions } from "./ScanOptions";
 import { useToast } from "src/hooks/Toast";
 import { GenerateOptions } from "./GenerateOptions";
@@ -207,22 +210,29 @@ export const LibraryTasks: React.FC = () => {
       return;
     }
 
-    return <DirectorySelectionDialog onClose={onScanDialogClosed} />;
+    return (
+      <DirectorySelectionDialog allowExclude onClose={onScanDialogClosed} />
+    );
   }
 
-  function onScanDialogClosed(paths?: string[]) {
+  function onScanDialogClosed(paths?: string[], mode?: DirectorySelectionMode) {
     if (paths) {
-      runScan(paths);
+      if (mode === "exclude") {
+        runScan(undefined, paths);
+      } else {
+        runScan(paths);
+      }
     }
 
     setDialogOpen({ scan: false });
   }
 
-  async function runScan(paths?: string[]) {
+  async function runScan(paths?: string[], excludePaths?: string[]) {
     try {
       await mutateMetadataScan({
         ...scanOptions,
         paths,
+        excludePaths,
       });
 
       Toast.success(

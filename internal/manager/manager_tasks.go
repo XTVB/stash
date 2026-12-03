@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -75,6 +76,21 @@ func getScanPaths(inputPaths []string) []*config.StashConfig {
 	return ret
 }
 
+// getScanExcludePaths returns the cleaned subset of inputPaths that are within
+// the paths managed by stash. Paths outside the stash library are dropped, since
+// they would never be scanned anyway.
+func getScanExcludePaths(inputPaths []string) []string {
+	filtered := filterStashPaths(inputPaths)
+
+	ret := make([]string, len(filtered))
+	for i, p := range filtered {
+		// #6618 - clean the path to ensure comparison works correctly
+		ret[i] = filepath.Clean(p)
+	}
+
+	return ret
+}
+
 // Filters the input array for paths that are within the paths managed by stash
 func filterStashPaths(inputPaths []string) []string {
 	if len(inputPaths) == 0 {
@@ -106,6 +122,9 @@ func (s *Manager) ScanSubscribe(ctx context.Context) <-chan bool {
 type ScanMetadataInput struct {
 	Paths []string `json:"paths"`
 
+	// If set, these paths and their sub-directories are excluded from the scan
+	ExcludePaths []string `json:"excludePaths"`
+
 	config.ScanMetadataOptions `mapstructure:",squash"`
 
 	// Filter options for the scan
@@ -118,7 +137,7 @@ type ScanMetaDataFilterInput struct {
 	MinModTime *time.Time `json:"minModTime"`
 }
 
-func (s *Manager) makeScanner(rescan bool, minModTime time.Time) *file.Scanner {
+func (s *Manager) makeScanner(rescan bool, minModTime time.Time, excludePaths []string) *file.Scanner {
 	cfg := config.GetInstance()
 	repo := s.Repository
 
@@ -142,7 +161,7 @@ func (s *Manager) makeScanner(rescan bool, minModTime time.Time) *file.Scanner {
 		FS:                    &file.OsFS{},
 		ZipFileExtensions:     cfg.GetGalleryExtensions(),
 		// FileHandlers must be set during execute as it needs progress reference
-		ScanFilters:            []file.PathFilter{newScanFilter(cfg, repo, minModTime)},
+		ScanFilters:            []file.PathFilter{newScanFilter(cfg, repo, minModTime, excludePaths)},
 		HandlerRequiredFilters: []file.Filter{newHandlerRequiredFilter(cfg, repo)},
 		// #4425 - isRootPath compares these against the NFC paths stored during scanning
 		RootPaths: fsutil.NormalizePaths(cfg.GetStashPaths().Paths()),
@@ -216,7 +235,8 @@ func (s *Manager) Scan(ctx context.Context, input ScanMetadataInput) (int, error
 		minModTime = *input.Filter.MinModTime
 	}
 
-	scanner := s.makeScanner(input.Rescan, minModTime)
+	excludePaths := getScanExcludePaths(input.ExcludePaths)
+	scanner := s.makeScanner(input.Rescan, minModTime, excludePaths)
 
 	// we want the generate task to run concurrently, but it shouldn't be created first
 	jobID := s.JobManager.Add(ctx, "Scanning...", job.MakeJobExec(func(ctx context.Context, progress *job.Progress) error {
@@ -228,6 +248,7 @@ func (s *Manager) Scan(ctx context.Context, input ScanMetadataInput) (int, error
 			scanner:         scanner,
 			generateOptions: makeGenerateOptions(input),
 			paths:           input.Paths,
+			excludePaths:    excludePaths,
 			taskQueue:       taskQueue,
 			subscriptions:   s.scanSubs,
 		}
@@ -283,7 +304,7 @@ func (s *Manager) ScanFile(ctx context.Context, input ScanFileInput) (models.Fil
 	// close in defer so the generate job still finishes if the scan panics
 	defer taskQueue.Close()
 
-	scanner := s.makeScanner(utils.IsTrue(input.Rescan), time.Time{})
+	scanner := s.makeScanner(utils.IsTrue(input.Rescan), time.Time{}, nil)
 	scanner.FileHandlers = getScanHandlers(input.ScanGenerateOptions, taskQueue)
 
 	scanJob := ScanJob{

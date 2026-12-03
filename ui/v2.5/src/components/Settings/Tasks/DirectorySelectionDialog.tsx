@@ -11,11 +11,19 @@ import { ModalComponent } from "src/components/Shared/Modal";
 import { FolderSelect } from "src/components/Shared/FolderSelect/FolderSelect";
 import { useConfigurationContext } from "src/hooks/Config";
 
+// whether the selected paths are the only ones processed, or the only ones
+// skipped
+export type DirectorySelectionMode = "include" | "exclude";
+
 interface IDirectorySelectionDialogProps {
   animation?: boolean;
   initialPaths?: string[];
   allowEmpty?: boolean;
-  onClose: (paths?: string[]) => void;
+  // if true, the dialog offers a choice between only processing the selected
+  // folders and processing everything except the selected folders
+  allowExclude?: boolean;
+  initialMode?: DirectorySelectionMode;
+  onClose: (paths?: string[], mode?: DirectorySelectionMode) => void;
 }
 
 export const DirectorySelectionDialog: React.FC<
@@ -23,6 +31,8 @@ export const DirectorySelectionDialog: React.FC<
 > = ({
   animation,
   allowEmpty = false,
+  allowExclude = false,
+  initialMode = "include",
   initialPaths = [],
   onClose,
   children,
@@ -33,6 +43,7 @@ export const DirectorySelectionDialog: React.FC<
   const libraryPaths = configuration?.general.stashes.map((s) => s.path);
 
   const [paths, setPaths] = useState<string[]>(initialPaths);
+  const [mode, setMode] = useState<DirectorySelectionMode>(initialMode);
   const [currentDirectory, setCurrentDirectory] = useState<string>("");
 
   function removePath(p: string) {
@@ -54,7 +65,7 @@ export const DirectorySelectionDialog: React.FC<
       header={intl.formatMessage({ id: "actions.select_folders" })}
       accept={{
         onClick: () => {
-          onClose(paths);
+          onClose(paths, mode);
         },
         text: intl.formatMessage({ id: "actions.confirm" }),
       }}
@@ -65,6 +76,31 @@ export const DirectorySelectionDialog: React.FC<
       }}
     >
       <div className="dialog-container">
+        {allowExclude && (
+          <Form.Group className="directory-selection-mode mb-3">
+            <Form.Check
+              id="directory-selection-mode-include"
+              name="directory-selection-mode"
+              type="radio"
+              checked={mode === "include"}
+              label={intl.formatMessage({
+                id: "config.tasks.only_selected_folders",
+              })}
+              onChange={() => setMode("include")}
+            />
+            <Form.Check
+              id="directory-selection-mode-exclude"
+              name="directory-selection-mode"
+              type="radio"
+              checked={mode === "exclude"}
+              label={intl.formatMessage({
+                id: "config.tasks.all_except_selected_folders",
+              })}
+              onChange={() => setMode("exclude")}
+            />
+          </Form.Group>
+        )}
+
         {paths.map((p) => (
           <Row className="align-items-center mb-1" key={p}>
             <Form.Label column xs={10}>

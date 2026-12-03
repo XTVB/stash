@@ -33,6 +33,7 @@ import (
 type ScanJob struct {
 	scanner         *file.Scanner
 	paths           []string
+	excludePaths    []string
 	generateOptions ScanGenerateOptions
 	taskQueue       *job.TaskQueue
 	subscriptions   *subscriptionManager
@@ -52,9 +53,15 @@ func (j *ScanJob) Execute(ctx context.Context, progress *job.Progress) error {
 	}
 
 	sp := getScanPaths(j.paths)
-	paths := make([]string, len(sp))
-	for i, p := range sp {
-		paths[i] = p.Path
+	paths := make([]string, 0, len(sp))
+	for _, p := range sp {
+		// don't walk a path that is entirely excluded
+		if fsutil.IsPathInDirs(j.excludePaths, p.Path) {
+			logger.Infof("Skipping %s as it is excluded from the scan", p.Path)
+			continue
+		}
+
+		paths = append(paths, p.Path)
 	}
 
 	start := time.Now()
@@ -593,18 +600,20 @@ type scanFilter struct {
 
 	stashPaths        config.StashConfigs
 	generatedPath     string
+	excludePaths      []string
 	videoExcludeRegex []*regexp.Regexp
 	imageExcludeRegex []*regexp.Regexp
 	minModTime        time.Time
 	stashIgnoreFilter *file.StashIgnoreFilter
 }
 
-func newScanFilter(c *config.Config, repo models.Repository, minModTime time.Time) *scanFilter {
+func newScanFilter(c *config.Config, repo models.Repository, minModTime time.Time, excludePaths []string) *scanFilter {
 	return &scanFilter{
 		extensionConfig:   newExtensionConfig(c),
 		txnManager:        repo.TxnManager,
 		stashPaths:        c.GetStashPaths(),
 		generatedPath:     c.GetGeneratedPath(),
+		excludePaths:      excludePaths,
 		videoExcludeRegex: generateRegexps(c.GetExcludes()),
 		imageExcludeRegex: generateRegexps(c.GetImageExcludes()),
 		minModTime:        minModTime,
@@ -620,6 +629,13 @@ func (f *scanFilter) Accept(ctx context.Context, path string, info fs.FileInfo, 
 
 	// exit early on cutoff
 	if info.Mode().IsRegular() && info.ModTime().Before(f.minModTime) {
+		return false
+	}
+
+	// skip paths that were explicitly excluded from this scan. Directories are
+	// skipped in their entirety by the walker.
+	if len(f.excludePaths) > 0 && zipFilePath == "" && fsutil.IsPathInDirs(f.excludePaths, path) {
+		logger.Debugf("Skipping %s as it is excluded from the scan", path)
 		return false
 	}
 
