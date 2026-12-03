@@ -85,6 +85,8 @@ input ScanMetaDataFilterInput {
 
 input ScanMetadataInput {
   paths: [String!]
+  "If set, these paths and their sub-directories are excluded from the scan"
+  excludePaths: [String!]
 
   "Forces a rescan on files even if modification time is unchanged"
   rescan: Boolean
