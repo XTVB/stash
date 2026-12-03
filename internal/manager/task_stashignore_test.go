@@ -43,7 +43,7 @@ func TestStashIgnoreUsesTopmostLibraryRootWithNestedLibraries(t *testing.T) {
 	}
 
 	scannerFilter := &scanFilter{
-		stashPaths:        stashPaths,
+		fileClassifier:    &fileClassifier{stashPaths: stashPaths},
 		generatedPath:     filepath.Join(root, "generated"),
 		stashIgnoreFilter: file.NewStashIgnoreFilter(),
 	}
@@ -54,7 +54,7 @@ func TestStashIgnoreUsesTopmostLibraryRootWithNestedLibraries(t *testing.T) {
 
 	verifyFilter := &verifyFilter{
 		scanFilter: scanFilter{
-			stashPaths:        stashPaths,
+			fileClassifier:    &fileClassifier{stashPaths: stashPaths},
 			generatedPath:     filepath.Join(root, "generated"),
 			stashIgnoreFilter: file.NewStashIgnoreFilter(),
 		},

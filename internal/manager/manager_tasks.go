@@ -20,36 +20,12 @@ import (
 	"github.com/stashapp/stash/pkg/utils"
 )
 
-func useAsVideo(pathname string) bool {
-	stash := config.StashConfigs.GetStashFromDirPath(instance.Config.GetStashPaths(), pathname)
-
-	if instance.Config.IsCreateImageClipsFromVideos() && stash != nil && stash.ExcludeVideo {
-		return false
-	}
-	return isVideo(pathname)
-}
-
-func useAsImage(pathname string) bool {
-	stash := config.StashConfigs.GetStashFromDirPath(instance.Config.GetStashPaths(), pathname)
-	if instance.Config.IsCreateImageClipsFromVideos() && stash != nil && stash.ExcludeVideo {
-		return isImage(pathname) || isVideo(pathname)
-	}
-	return isImage(pathname)
-}
-
-func isZip(pathname string) bool {
-	gExt := config.GetInstance().GetGalleryExtensions()
-	return fsutil.MatchExtension(pathname, gExt)
-}
-
-func isVideo(pathname string) bool {
-	vidExt := config.GetInstance().GetVideoExtensions()
-	return fsutil.MatchExtension(pathname, vidExt)
-}
-
-func isImage(pathname string) bool {
-	imgExt := config.GetInstance().GetImageExtensions()
-	return fsutil.MatchExtension(pathname, imgExt)
+// IOBoundParallelism returns the number of workers to use for work that waits
+// on the filesystem or the database rather than using the CPU, such as
+// reading directories. It is more than the number of parallel tasks, which
+// is sized for work that uses the CPU.
+func IOBoundParallelism(c *config.Config) int {
+	return c.GetParallelTasksWithAutoDetection() * 2
 }
 
 func getScanPaths(inputPaths []string) []*config.StashConfig {
@@ -141,6 +117,10 @@ func (s *Manager) makeScanner(rescan bool, minModTime time.Time, excludePaths []
 	cfg := config.GetInstance()
 	repo := s.Repository
 
+	// the file type configuration is consulted several times for every file,
+	// so use a snapshot of it for the duration of the scan
+	classifier := newFileClassifier(cfg)
+
 	return &file.Scanner{
 		Repository: file.NewRepository(s.Repository),
 		FileDecorators: []file.Decorator{
@@ -148,21 +128,21 @@ func (s *Manager) makeScanner(rescan bool, minModTime time.Time, excludePaths []
 				Decorator: &video.Decorator{
 					FFProbe: s.FFProbe,
 				},
-				Filter: file.FilterFunc(videoFileFilter),
+				Filter: file.FilterFunc(classifier.videoFileFilter),
 			},
 			&file.FilteredDecorator{
 				Decorator: &file_image.Decorator{
 					FFProbe: s.FFProbe,
 				},
-				Filter: file.FilterFunc(imageFileFilter),
+				Filter: file.FilterFunc(classifier.imageFileFilter),
 			},
 		},
-		FingerprintCalculator: &fingerprintCalculator{s.Config},
+		FingerprintCalculator: &fingerprintCalculator{Config: s.Config, classifier: classifier},
 		FS:                    &file.OsFS{},
 		ZipFileExtensions:     cfg.GetGalleryExtensions(),
 		// FileHandlers must be set during execute as it needs progress reference
-		ScanFilters:            []file.PathFilter{newScanFilter(cfg, repo, minModTime, excludePaths)},
-		HandlerRequiredFilters: []file.Filter{newHandlerRequiredFilter(cfg, repo)},
+		ScanFilters:            []file.PathFilter{newScanFilter(cfg, repo, minModTime, excludePaths, classifier)},
+		HandlerRequiredFilters: []file.Filter{newHandlerRequiredFilter(cfg, repo, classifier)},
 		// #4425 - isRootPath compares these against the NFC paths stored during scanning
 		RootPaths: fsutil.NormalizePaths(cfg.GetStashPaths().Paths()),
 		Rescan:    rescan,
@@ -496,7 +476,8 @@ func (s *Manager) VerifyPaths(ctx context.Context, options file.VerifyOptions) i
 		PurgeHandlers: []file.PurgeHandler{
 			&purgeHandler{},
 		},
-		TrashPath: s.Config.GetDeleteTrashPath(),
+		TrashPath:   s.Config.GetDeleteTrashPath(),
+		Parallelism: IOBoundParallelism(s.Config),
 	}
 
 	j := verifyJob{

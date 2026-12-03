@@ -2,6 +2,13 @@ package match
 
 import "testing"
 
+// nameMatchesPath returns the index in the path for the right-most match of
+// the name, or -1 if it is not found.
+func nameMatchesPath(name, path string) int {
+	pm := newPathMatcher(path)
+	return pm.match(name)
+}
+
 func Test_nameMatchesPath(t *testing.T) {
 	const name = "first last"
 	const unicodeName = "伏字"

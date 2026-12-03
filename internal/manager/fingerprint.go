@@ -15,6 +15,31 @@ import (
 
 type fingerprintCalculator struct {
 	Config *config.Config
+
+	// classifier is a snapshot of the file type configuration
+	classifier *fileClassifier
+}
+
+// requiredFingerprints returns the fingerprints that a file at the given path
+// should have.
+func (c *fingerprintCalculator) requiredFingerprints(path string) (oshash bool, md5 bool) {
+	if !c.classifier.useAsVideo(path) {
+		return false, true
+	}
+
+	// only calculate MD5 for videos if enabled in config
+	return true, c.Config.IsCalculateMD5()
+}
+
+// IsMissingFingerprints implements file.MissingFingerprintChecker.
+func (c *fingerprintCalculator) IsMissingFingerprints(f *models.BaseFile) bool {
+	oshash, md5 := c.requiredFingerprints(f.Path)
+
+	if oshash && f.Fingerprints.For(models.FingerprintTypeOshash) == nil {
+		return true
+	}
+
+	return md5 && f.Fingerprints.For(models.FingerprintTypeMD5) == nil
 }
 
 func (c *fingerprintCalculator) calculateOshash(f *models.BaseFile, o file.Opener) (*models.Fingerprint, error) {
@@ -62,9 +87,9 @@ func (c *fingerprintCalculator) calculateMD5(o file.Opener) (*models.Fingerprint
 
 func (c *fingerprintCalculator) CalculateFingerprints(f *models.BaseFile, o file.Opener, useExisting bool) ([]models.Fingerprint, error) {
 	var ret []models.Fingerprint
-	calculateMD5 := true
+	calculateOshash, calculateMD5 := c.requiredFingerprints(f.Path)
 
-	if useAsVideo(f.Path) {
+	if calculateOshash {
 		var (
 			fp  *models.Fingerprint
 			err error
@@ -83,9 +108,6 @@ func (c *fingerprintCalculator) CalculateFingerprints(f *models.BaseFile, o file
 		}
 
 		ret = append(ret, *fp)
-
-		// only calculate MD5 if enabled in config
-		calculateMD5 = c.Config.IsCalculateMD5()
 	}
 
 	if calculateMD5 {

@@ -205,17 +205,69 @@ func (j *purgeMissingJob) deleteGallery(ctx context.Context, id int) {
 	}
 }
 
-type purgeHandler struct{}
+type purgeHandler struct {
+	// prepared holds the files that PrepareFiles was last called for, and
+	// associations what they were associated with at the time
+	prepared     map[models.FileID]struct{}
+	associations *models.FolderFileAssociations
+}
+
+// PrepareFiles implements file.PurgePreparer. It finds out which kinds of
+// object each of the files is associated with, so that HandleFile doesn't
+// have to query for the kinds that a file has none of.
+//
+// What it finds stays good for as long as the transaction lasts: handling
+// the files only ever removes associations.
+func (h *purgeHandler) PrepareFiles(ctx context.Context, fileIDs []models.FileID) error {
+	h.prepared = nil
+	h.associations = nil
+
+	getter, ok := GetInstance().Repository.File.(models.FileAssociationGetter)
+	if !ok {
+		return nil
+	}
+
+	associations, err := getter.GetFileAssociations(ctx, fileIDs)
+	if err != nil {
+		return err
+	}
+
+	h.prepared = make(map[models.FileID]struct{}, len(fileIDs))
+	for _, id := range fileIDs {
+		h.prepared[id] = struct{}{}
+	}
+	h.associations = associations
+
+	return nil
+}
+
+// hasNone returns true if the file is known not to be associated with any of
+// a kind of object. associated holds the files that are, of those that were
+// prepared.
+func (h *purgeHandler) hasNone(fileID models.FileID, associated func(a *models.FolderFileAssociations) map[models.FileID]struct{}) bool {
+	if _, prepared := h.prepared[fileID]; !prepared {
+		return false
+	}
+
+	_, found := associated(h.associations)[fileID]
+	return !found
+}
 
 func (h *purgeHandler) HandleFile(ctx context.Context, fileDeleter *file.Deleter, fileID models.FileID) error {
-	if err := h.handleRelatedScenes(ctx, fileDeleter, fileID); err != nil {
-		return err
+	if !h.hasNone(fileID, func(a *models.FolderFileAssociations) map[models.FileID]struct{} { return a.SceneFiles }) {
+		if err := h.handleRelatedScenes(ctx, fileDeleter, fileID); err != nil {
+			return err
+		}
 	}
-	if err := h.handleRelatedGalleries(ctx, fileID); err != nil {
-		return err
+	if !h.hasNone(fileID, func(a *models.FolderFileAssociations) map[models.FileID]struct{} { return a.GalleryFiles }) {
+		if err := h.handleRelatedGalleries(ctx, fileID); err != nil {
+			return err
+		}
 	}
-	if err := h.handleRelatedImages(ctx, fileDeleter, fileID); err != nil {
-		return err
+	if !h.hasNone(fileID, func(a *models.FolderFileAssociations) map[models.FileID]struct{} { return a.ImageFiles }) {
+		if err := h.handleRelatedImages(ctx, fileDeleter, fileID); err != nil {
+			return err
+		}
 	}
 
 	return nil

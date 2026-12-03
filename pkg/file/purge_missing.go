@@ -99,14 +99,12 @@ func (j *purgeMissingJob) purgeMissingFiles(ctx context.Context) error {
 		}
 		return files, nil
 	}, func(files []models.File) (int, error) {
-		failed := 0
-		for _, f := range files {
-			if !j.purge("file", f.Base().Path, func() bool { return j.deleteFile(ctx, f.Base().ID, f.Base().Path) }) {
-				failed++
-			}
-			j.progress.Increment()
+		entries := make([]purgeEntry, len(files))
+		for i, f := range files {
+			entries[i] = purgeEntry{fileID: f.Base().ID, path: f.Base().Path}
 		}
-		return j.nextOffset(failed), nil
+
+		return j.nextOffset(j.purgeEntries(ctx, entries)), nil
 	})
 }
 
@@ -119,26 +117,29 @@ func (j *purgeMissingJob) purgeMissingFolders(ctx context.Context) error {
 		}
 		return folders, nil
 	}, func(folders []*models.Folder) (int, error) {
-		failed := 0
-		for _, f := range folders {
-			if !j.purge("folder", f.Path, func() bool { return j.deleteFolder(ctx, f.ID, f.Path) }) {
-				failed++
-			}
-			j.progress.Increment()
+		entries := make([]purgeEntry, len(folders))
+		for i, f := range folders {
+			entries[i] = purgeEntry{folderID: f.ID, path: f.Path}
 		}
-		return j.nextOffset(failed), nil
+
+		return j.nextOffset(j.purgeEntries(ctx, entries)), nil
 	})
 }
 
-// purge logs and runs del, or only logs in dry run. Returns false if the delete failed.
-func (j *purgeMissingJob) purge(kind, path string, del func() bool) bool {
+// purgeEntries logs and deletes the entries, or only logs in dry run. It
+// returns the number of entries that could not be deleted.
+func (j *purgeMissingJob) purgeEntries(ctx context.Context, entries []purgeEntry) (failed int) {
 	if j.options.DryRun {
-		logger.Infof("Would delete %s %q from database", kind, path)
-		return true
+		for _, e := range entries {
+			logger.Infof("Would delete %s %q from database", e.kind(), e.path)
+			j.progress.Increment()
+		}
+		return 0
 	}
 
-	logger.Infof("Deleting %s %q from database", kind, path)
-	return del()
+	return j.deleteAll(ctx, entries, func(e purgeEntry) {
+		logger.Infof("Deleting %s %q from database", e.kind(), e.path)
+	}, j.progress.Increment)
 }
 
 // nextOffset returns how far to advance after a full batch.

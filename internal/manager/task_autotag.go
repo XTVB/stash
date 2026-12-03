@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/stashapp/stash/internal/autotag"
@@ -16,439 +18,237 @@ import (
 	"github.com/stashapp/stash/pkg/match"
 	"github.com/stashapp/stash/pkg/models"
 	"github.com/stashapp/stash/pkg/scene"
+	"github.com/stashapp/stash/pkg/sliceutil"
 )
 
 type autoTagJob struct {
 	repository models.Repository
 	input      AutoTagMetadataInput
-
-	cache match.Cache
 }
+
+// autoTagWildcard is given in place of the IDs of performers, studios or
+// tags, to auto-tag with all of them.
+const autoTagWildcard = "*"
 
 func (j *autoTagJob) Execute(ctx context.Context, progress *job.Progress) error {
 	begin := time.Now()
 
-	input := j.input
-	if j.isFileBasedAutoTag(input) {
-		// doing file-based auto-tag
-		j.autoTagFiles(ctx, progress, input.Paths, len(input.Performers) > 0, len(input.Studios) > 0, len(input.Tags) > 0)
-	} else {
-		// doing specific performer/studio/tag auto-tag
-		j.autoTagSpecific(ctx, progress)
-	}
+	j.autoTag(ctx, progress)
 
 	logger.Infof("Finished auto-tag after %s", time.Since(begin).String())
 	return nil
 }
 
+// isFileBasedAutoTag returns true if the input is to auto-tag with all of
+// each kind of entity that it includes, rather than with specific ones.
 func (j *autoTagJob) isFileBasedAutoTag(input AutoTagMetadataInput) bool {
-	const wildcard = "*"
 	performerIds := input.Performers
 	studioIds := input.Studios
 	tagIds := input.Tags
 
-	return (len(performerIds) == 0 || performerIds[0] == wildcard) && (len(studioIds) == 0 || studioIds[0] == wildcard) && (len(tagIds) == 0 || tagIds[0] == wildcard)
+	return (len(performerIds) == 0 || performerIds[0] == autoTagWildcard) && (len(studioIds) == 0 || studioIds[0] == autoTagWildcard) && (len(tagIds) == 0 || tagIds[0] == autoTagWildcard)
 }
 
-func (j *autoTagJob) autoTagFiles(ctx context.Context, progress *job.Progress, paths []string, performers, studios, tags bool) {
-	// Preload entity sets once. Each worker then matches against the
-	// in-memory set instead of paying a QueryForAutoTag roundtrip per file.
+// autoTag tags the scenes, images and galleries in the paths of the input
+// with the performers, studios and tags of the input.
+//
+// Whether it is given specific performers, studios and tags or all of them,
+// it works through the files, matching each against all of the entities at
+// once. Auto-tagging with specific entities differs in one way, to keep the
+// behaviour that it has always had: an entity is found wherever its name is,
+// including a name that doesn't begin with two letters or digits, which is
+// otherwise not looked for. See match.BulkEntities.CandidatesByPrefix.
+func (j *autoTagJob) autoTag(ctx context.Context, progress *job.Progress) {
+	input := j.input
 	r := j.repository
-	preloadBegin := time.Now()
+
+	loadBegin := time.Now()
+
+	var entities match.BulkEntities
 	if err := r.WithReadTxn(ctx, func(ctx context.Context) error {
-		if performers {
-			if err := j.cache.PreloadPerformers(ctx, r.Performer); err != nil {
-				return fmt.Errorf("preloading performers: %w", err)
-			}
+		var err error
+
+		entities.Performers, err = j.loadPerformers(ctx, input.Performers)
+		if err != nil {
+			return err
 		}
-		if studios {
-			if err := j.cache.PreloadStudios(ctx, r.Studio); err != nil {
-				return fmt.Errorf("preloading studios: %w", err)
-			}
+
+		entities.Studios, err = j.loadStudios(ctx, input.Studios)
+		if err != nil {
+			return err
 		}
-		if tags {
-			if err := j.cache.PreloadTags(ctx, r.Tag); err != nil {
-				return fmt.Errorf("preloading tags: %w", err)
-			}
-		}
-		return nil
+
+		entities.Tags, err = j.loadTags(ctx, input.Tags)
+		return err
 	}); err != nil {
 		if !job.IsCancelled(ctx) {
-			logger.Errorf("auto-tag preload error: %v", err)
+			logger.Errorf("auto-tag error: %v", err)
 		}
 		return
 	}
-	logger.Infof("Preloaded auto-tag entities in %s", time.Since(preloadBegin))
+
+	entities.CandidatesByPrefix = j.isFileBasedAutoTag(input)
+
+	logger.Infof("Loaded %d performers, %d studios, %d tags for auto-tag in %s", len(entities.Performers), len(entities.Studios), len(entities.Tags), time.Since(loadBegin))
+
+	if len(entities.Performers)+len(entities.Studios)+len(entities.Tags) == 0 {
+		logger.Info("Nothing to auto-tag with")
+		return
+	}
 
 	t := autoTagFilesTask{
-		paths:      paths,
-		performers: performers,
-		studios:    studios,
-		tags:       tags,
+		paths:      input.Paths,
 		progress:   progress,
-		repository: j.repository,
-		cache:      &j.cache,
+		repository: r,
+		tagger: &autotag.BulkTagger{
+			TxnManager: r.TxnManager,
+			Matcher:    match.NewBulkMatcher(entities),
+			Performers: len(entities.Performers) > 0,
+			Studios:    len(entities.Studios) > 0,
+			Tags:       len(entities.Tags) > 0,
+		},
 	}
 
 	t.process(ctx)
 }
 
-func (j *autoTagJob) autoTagSpecific(ctx context.Context, progress *job.Progress) {
-	input := j.input
-	performerIds := input.Performers
-	studioIds := input.Studios
-	tagIds := input.Tags
-
-	performerCount := len(performerIds)
-	studioCount := len(studioIds)
-	tagCount := len(tagIds)
-
-	r := j.repository
-	if err := r.WithReadTxn(ctx, func(ctx context.Context) error {
-		performerQuery := r.Performer
-		studioQuery := r.Studio
-		tagQuery := r.Tag
-
-		const wildcard = "*"
-		var err error
-		if performerCount == 1 && performerIds[0] == wildcard {
-			performerCount, err = performerQuery.Count(ctx)
-			if err != nil {
-				return fmt.Errorf("getting performer count: %v", err)
-			}
-		}
-		if studioCount == 1 && studioIds[0] == wildcard {
-			studioCount, err = studioQuery.Count(ctx)
-			if err != nil {
-				return fmt.Errorf("getting studio count: %v", err)
-			}
-		}
-		if tagCount == 1 && tagIds[0] == wildcard {
-			tagCount, err = tagQuery.Count(ctx)
-			if err != nil {
-				return fmt.Errorf("getting tag count: %v", err)
-			}
+// autoTagIDs returns the IDs that the strings hold. It returns true instead
+// if they include the wildcard. A string that isn't an ID is logged, and left
+// out.
+func autoTagIDs(kind string, ids []string) (ret []int, all bool) {
+	for _, id := range ids {
+		if id == autoTagWildcard {
+			return nil, true
 		}
 
-		return nil
-	}); err != nil {
-		if !job.IsCancelled(ctx) {
-			logger.Errorf("auto-tag error: %v", err)
+		idInt, err := strconv.Atoi(id)
+		if err != nil {
+			logger.Errorf("auto-tag error: parsing %s id %s: %v", kind, id, err)
+			continue
 		}
-		return
+
+		ret = sliceutil.AppendUnique(ret, idInt)
 	}
 
-	total := performerCount + studioCount + tagCount
-	progress.SetTotal(total)
-
-	logger.Infof("Starting auto-tag of %d performers, %d studios, %d tags", performerCount, studioCount, tagCount)
-
-	j.autoTagPerformers(ctx, progress, input.Paths, performerIds)
-	j.autoTagStudios(ctx, progress, input.Paths, studioIds)
-	j.autoTagTags(ctx, progress, input.Paths, tagIds)
+	return ret, false
 }
 
-func (j *autoTagJob) autoTagPerformers(ctx context.Context, progress *job.Progress, paths []string, performerIds []string) {
-	if job.IsCancelled(ctx) {
-		return
-	}
-
-	r := j.repository
-	tagger := autotag.Tagger{
-		TxnManager: r.TxnManager,
-		Cache:      &j.cache,
-	}
-
-	for _, performerId := range performerIds {
-		var performers []*models.Performer
-
-		if err := r.WithDB(ctx, func(ctx context.Context) error {
-			performerQuery := r.Performer
-			ignoreAutoTag := false
-			perPage := -1
-
-			if performerId == "*" {
-				var err error
-				performers, _, err = performerQuery.Query(ctx, &models.PerformerFilterType{
-					IgnoreAutoTag: &ignoreAutoTag,
-				}, &models.FindFilterType{
-					PerPage: &perPage,
-				})
-				if err != nil {
-					return fmt.Errorf("querying performers: %w", err)
-				}
-			} else {
-				performerIdInt, err := strconv.Atoi(performerId)
-				if err != nil {
-					return fmt.Errorf("parsing performer id %s: %w", performerId, err)
-				}
-
-				performer, err := performerQuery.Find(ctx, performerIdInt)
-				if err != nil {
-					return fmt.Errorf("finding performer id %s: %w", performerId, err)
-				}
-
-				if performer == nil {
-					return fmt.Errorf("performer with id %s not found", performerId)
-				}
-
-				if performer.IgnoreAutoTag {
-					logger.Infof("Skipping performer %s because auto-tag is disabled", performer.Name)
-					return nil
-				}
-
-				if err := performer.LoadAliases(ctx, r.Performer); err != nil {
-					return fmt.Errorf("loading aliases for performer %d: %w", performer.ID, err)
-				}
-				performers = append(performers, performer)
-			}
-
-			for _, performer := range performers {
-				if job.IsCancelled(ctx) {
-					return nil
-				}
-
-				err := func() error {
-					if err := tagger.PerformerScenes(ctx, performer, paths, r.Scene); err != nil {
-						return fmt.Errorf("processing scenes: %w", err)
-					}
-					if err := tagger.PerformerImages(ctx, performer, paths, r.Image); err != nil {
-						return fmt.Errorf("processing images: %w", err)
-					}
-					if err := tagger.PerformerGalleries(ctx, performer, paths, r.Gallery); err != nil {
-						return fmt.Errorf("processing galleries: %w", err)
-					}
-
-					return nil
-				}()
-
-				if job.IsCancelled(ctx) {
-					return nil
-				}
-
-				if err != nil {
-					return fmt.Errorf("tagging performer '%s': %s", performer.Name, err.Error())
-				}
-
-				progress.Increment()
-			}
-
-			return nil
-		}); err != nil {
-			logger.Errorf("auto-tag error: %v", err)
+// findAutoTagEntities returns the performers, studios or tags with the given
+// IDs. Those that don't exist, and those that are set to be ignored by
+// auto-tag, are logged and left out. ignored returns the name of an entity,
+// and whether it is set to be ignored.
+func findAutoTagEntities[T any](ctx context.Context, kind string, ids []int, find func(ctx context.Context, id int) (*T, error), ignored func(*T) (string, bool)) ([]*T, error) {
+	var ret []*T
+	for _, id := range ids {
+		entity, err := find(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("finding %s id %d: %w", kind, id, err)
 		}
 
-		if job.IsCancelled(ctx) {
-			logger.Info("Stopping performer auto-tag due to user request")
-			return
+		if entity == nil {
+			logger.Errorf("auto-tag error: %s with id %d not found", kind, id)
+			continue
 		}
+
+		if name, ignore := ignored(entity); ignore {
+			logger.Infof("Skipping %s %s because auto-tag is disabled", kind, name)
+			continue
+		}
+
+		ret = append(ret, entity)
 	}
+
+	return ret, nil
 }
 
-func (j *autoTagJob) autoTagStudios(ctx context.Context, progress *job.Progress, paths []string, studioIds []string) {
-	if job.IsCancelled(ctx) {
-		return
-	}
-
+// loadPerformers returns the performers to auto-tag with: those with the
+// given IDs, or all performers if the wildcard is given. Performers that are
+// set to be ignored by auto-tag are left out.
+func (j *autoTagJob) loadPerformers(ctx context.Context, ids []string) ([]*models.Performer, error) {
 	r := j.repository
-	tagger := autotag.Tagger{
-		TxnManager: r.TxnManager,
-		Cache:      &j.cache,
+
+	idInts, all := autoTagIDs("performer", ids)
+	if all {
+		ret, err := match.AutoTagPerformers(ctx, r.Performer)
+		if err != nil {
+			return nil, fmt.Errorf("querying performers: %w", err)
+		}
+		return ret, nil
 	}
 
-	for _, studioId := range studioIds {
-		var studios []*models.Studio
-
-		if err := r.WithDB(ctx, func(ctx context.Context) error {
-			studioQuery := r.Studio
-			ignoreAutoTag := false
-			perPage := -1
-			if studioId == "*" {
-				var err error
-				studios, _, err = studioQuery.Query(ctx, &models.StudioFilterType{
-					IgnoreAutoTag: &ignoreAutoTag,
-				}, &models.FindFilterType{
-					PerPage: &perPage,
-				})
-				if err != nil {
-					return fmt.Errorf("querying studios: %v", err)
-				}
-			} else {
-				studioIdInt, err := strconv.Atoi(studioId)
-				if err != nil {
-					return fmt.Errorf("parsing studio id %s: %s", studioId, err.Error())
-				}
-
-				studio, err := studioQuery.Find(ctx, studioIdInt)
-				if err != nil {
-					return fmt.Errorf("finding studio id %s: %s", studioId, err.Error())
-				}
-
-				if studio == nil {
-					return fmt.Errorf("studio with id %s not found", studioId)
-				}
-
-				if studio.IgnoreAutoTag {
-					logger.Infof("Skipping studio %s because auto-tag is disabled", studio.Name)
-					return nil
-				}
-
-				studios = append(studios, studio)
-			}
-
-			for _, studio := range studios {
-				if job.IsCancelled(ctx) {
-					return nil
-				}
-
-				err := func() error {
-					aliases, err := r.Studio.GetAliases(ctx, studio.ID)
-					if err != nil {
-						return fmt.Errorf("getting studio aliases: %w", err)
-					}
-
-					if err := tagger.StudioScenes(ctx, studio, paths, aliases, r.Scene); err != nil {
-						return fmt.Errorf("processing scenes: %w", err)
-					}
-					if err := tagger.StudioImages(ctx, studio, paths, aliases, r.Image); err != nil {
-						return fmt.Errorf("processing images: %w", err)
-					}
-					if err := tagger.StudioGalleries(ctx, studio, paths, aliases, r.Gallery); err != nil {
-						return fmt.Errorf("processing galleries: %w", err)
-					}
-
-					return nil
-				}()
-
-				if job.IsCancelled(ctx) {
-					return nil
-				}
-
-				if err != nil {
-					return fmt.Errorf("tagging studio '%s': %s", studio.Name, err.Error())
-				}
-
-				progress.Increment()
-			}
-
-			return nil
-		}); err != nil {
-			logger.Errorf("auto-tag error: %v", err)
-		}
-
-		if job.IsCancelled(ctx) {
-			logger.Info("Stopping studio auto-tag due to user request")
-			return
-		}
-	}
+	return findAutoTagEntities(ctx, "performer", idInts, r.Performer.Find, func(p *models.Performer) (string, bool) {
+		return p.Name, p.IgnoreAutoTag
+	})
 }
 
-func (j *autoTagJob) autoTagTags(ctx context.Context, progress *job.Progress, paths []string, tagIds []string) {
-	if job.IsCancelled(ctx) {
-		return
-	}
-
+// loadStudios returns the studios to auto-tag with, and their aliases. See
+// loadPerformers.
+func (j *autoTagJob) loadStudios(ctx context.Context, ids []string) ([]match.BulkStudio, error) {
 	r := j.repository
-	tagger := autotag.Tagger{
-		TxnManager: r.TxnManager,
-		Cache:      &j.cache,
+
+	idInts, all := autoTagIDs("studio", ids)
+	if all {
+		ret, err := match.AutoTagStudios(ctx, r.Studio)
+		if err != nil {
+			return nil, fmt.Errorf("querying studios: %w", err)
+		}
+		return ret, nil
 	}
 
-	for _, tagId := range tagIds {
-		var tags []*models.Tag
-		if err := r.WithDB(ctx, func(ctx context.Context) error {
-			tagQuery := r.Tag
-			ignoreAutoTag := false
-			perPage := -1
-			if tagId == "*" {
-				var err error
-				tags, _, err = tagQuery.Query(ctx, &models.TagFilterType{
-					IgnoreAutoTag: &ignoreAutoTag,
-				}, &models.FindFilterType{
-					PerPage: &perPage,
-				})
-				if err != nil {
-					return fmt.Errorf("querying tags: %v", err)
-				}
-			} else {
-				tagIdInt, err := strconv.Atoi(tagId)
-				if err != nil {
-					return fmt.Errorf("parsing tag id %s: %s", tagId, err.Error())
-				}
-
-				tag, err := tagQuery.Find(ctx, tagIdInt)
-				if err != nil {
-					return fmt.Errorf("finding tag id %s: %s", tagId, err.Error())
-				}
-
-				if tag == nil {
-					return fmt.Errorf("tag with id %s not found", tagId)
-				}
-
-				if tag.IgnoreAutoTag {
-					logger.Infof("Skipping tag %s because auto-tag is disabled", tag.Name)
-					return nil
-				}
-
-				tags = append(tags, tag)
-			}
-
-			for _, tag := range tags {
-				if job.IsCancelled(ctx) {
-					return nil
-				}
-
-				err := func() error {
-					aliases, err := r.Tag.GetAliases(ctx, tag.ID)
-					if err != nil {
-						return fmt.Errorf("getting tag aliases: %w", err)
-					}
-
-					if err := tagger.TagScenes(ctx, tag, paths, aliases, r.Scene); err != nil {
-						return fmt.Errorf("processing scenes: %w", err)
-					}
-					if err := tagger.TagImages(ctx, tag, paths, aliases, r.Image); err != nil {
-						return fmt.Errorf("processing images: %w", err)
-					}
-					if err := tagger.TagGalleries(ctx, tag, paths, aliases, r.Gallery); err != nil {
-						return fmt.Errorf("processing galleries: %w", err)
-					}
-
-					return nil
-				}()
-
-				if job.IsCancelled(ctx) {
-					return nil
-				}
-
-				if err != nil {
-					return fmt.Errorf("tagging tag '%s': %s", tag.Name, err.Error())
-				}
-
-				progress.Increment()
-			}
-
-			return nil
-		}); err != nil {
-			logger.Errorf("auto-tag error: %v", err)
-		}
-
-		if job.IsCancelled(ctx) {
-			logger.Info("Stopping tag auto-tag due to user request")
-			return
-		}
+	studios, err := findAutoTagEntities(ctx, "studio", idInts, r.Studio.Find, func(s *models.Studio) (string, bool) {
+		return s.Name, s.IgnoreAutoTag
+	})
+	if err != nil {
+		return nil, err
 	}
+
+	ret, err := match.WithStudioAliases(ctx, r.Studio, studios)
+	if err != nil {
+		return nil, fmt.Errorf("getting studio aliases: %w", err)
+	}
+
+	return ret, nil
+}
+
+// loadTags returns the tags to auto-tag with, and their aliases. See
+// loadPerformers.
+func (j *autoTagJob) loadTags(ctx context.Context, ids []string) ([]match.BulkTag, error) {
+	r := j.repository
+
+	idInts, all := autoTagIDs("tag", ids)
+	if all {
+		ret, err := match.AutoTagTags(ctx, r.Tag)
+		if err != nil {
+			return nil, fmt.Errorf("querying tags: %w", err)
+		}
+		return ret, nil
+	}
+
+	tags, err := findAutoTagEntities(ctx, "tag", idInts, r.Tag.Find, func(t *models.Tag) (string, bool) {
+		return t.Name, t.IgnoreAutoTag
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ret, err := match.WithTagAliases(ctx, r.Tag, tags)
+	if err != nil {
+		return nil, fmt.Errorf("getting tag aliases: %w", err)
+	}
+
+	return ret, nil
 }
 
 type autoTagFilesTask struct {
-	paths      []string
-	performers bool
-	studios    bool
-	tags       bool
+	paths []string
 
 	progress   *job.Progress
 	repository models.Repository
-	cache      *match.Cache
+	tagger     *autotag.BulkTagger
+
+	// processed is the number of objects that have been auto-tagged
+	processed      int
+	processedMutex sync.Mutex
 }
 
 func (t *autoTagFilesTask) makeSceneFilter() *models.SceneFilterType {
@@ -569,224 +369,182 @@ func (t *autoTagFilesTask) getCount(ctx context.Context) (int, error) {
 	return sceneCount + imageCount + galleryCount, nil
 }
 
-func (t *autoTagFilesTask) processScenes(ctx context.Context) {
-	if job.IsCancelled(ctx) {
-		return
-	}
+// autoTagBatchSize is the number of scenes, images or galleries that are
+// loaded, matched and updated together.
+const autoTagBatchSize = 1000
 
-	workers := config.GetInstance().GetParallelTasksWithAutoDetection() * 2
-	logger.Infof("Auto-tagging scenes (workers=%d)...", workers)
+// autoTagIDsFunc returns the IDs of the next batch of objects to auto-tag:
+// those with the lowest IDs that are greater than lastID.
+type autoTagIDsFunc func(ctx context.Context, lastID int) ([]int, error)
 
-	const batchSize = 1000
-	const queueSize = batchSize * 4
-
-	findFilter := models.KeysetFindFilter(batchSize)
-	sceneFilter := t.makeSceneFilter()
-	r := t.repository
-
-	taskQueue := job.NewTaskQueue(ctx, t.progress, queueSize, make(chan struct{}, workers))
-	defer taskQueue.Close()
-
-	var lastID, processed int
-	for {
-		filter := sceneFilter
-		if lastID != 0 {
-			filter = &models.SceneFilterType{
-				ID: &models.IntCriterionInput{
-					Value:    lastID,
-					Modifier: models.CriterionModifierGreaterThan,
-				},
-			}
-			filter.And = sceneFilter
-		}
-
-		var scenes []*models.Scene
-		if err := r.WithReadTxn(ctx, func(ctx context.Context) error {
-			var err error
-			scenes, err = scene.Query(ctx, r.Scene, filter, findFilter)
-			return err
-		}); err != nil {
-			if !job.IsCancelled(ctx) {
-				logger.Errorf("error querying scenes for auto-tag: %v", err)
-			}
-			return
-		}
-
-		for _, ss := range scenes {
-			if job.IsCancelled(ctx) {
-				logger.Info("Stopping auto-tag due to user request")
-				return
-			}
-			taskQueue.Add(fmt.Sprintf("Auto-tagging %s", ss.DisplayName()), func(ctx context.Context) {
-				tt := autoTagSceneTask{
-					repository: r,
-					scene:      ss,
-					performers: t.performers,
-					studios:    t.studios,
-					tags:       t.tags,
-					cache:      t.cache,
-				}
-				tt.Start(ctx)
-				t.progress.Increment()
-			})
-		}
-
-		if len(scenes) < batchSize {
-			return
-		}
-
-		lastID = scenes[len(scenes)-1].ID
-		processed += len(scenes)
-		if processed%(batchSize*10) == 0 {
-			logger.Infof("Processed %d scenes...", processed)
+func (t *autoTagFilesTask) sceneIDs(ctx context.Context, lastID int) ([]int, error) {
+	filter := t.makeSceneFilter()
+	if lastID != 0 {
+		filter = &models.SceneFilterType{
+			ID: &models.IntCriterionInput{
+				Value:    lastID,
+				Modifier: models.CriterionModifierGreaterThan,
+			},
+			And: filter,
 		}
 	}
+
+	result, err := t.repository.Scene.Query(ctx, scene.QueryOptions(filter, models.KeysetFindFilter(autoTagBatchSize), false))
+	if err != nil {
+		return nil, err
+	}
+
+	return result.IDs, nil
 }
 
-func (t *autoTagFilesTask) processImages(ctx context.Context) {
-	if job.IsCancelled(ctx) {
-		return
-	}
-
-	workers := config.GetInstance().GetParallelTasksWithAutoDetection() * 2
-	logger.Infof("Auto-tagging images (workers=%d)...", workers)
-
-	const batchSize = 1000
-	const queueSize = batchSize * 4
-
-	findFilter := models.KeysetFindFilter(batchSize)
-	imageFilter := t.makeImageFilter()
-	r := t.repository
-
-	taskQueue := job.NewTaskQueue(ctx, t.progress, queueSize, make(chan struct{}, workers))
-	defer taskQueue.Close()
-
-	var lastID, processed int
-	for {
-		filter := imageFilter
-		if lastID != 0 {
-			filter = &models.ImageFilterType{
-				ID: &models.IntCriterionInput{
-					Value:    lastID,
-					Modifier: models.CriterionModifierGreaterThan,
-				},
-			}
-			filter.And = imageFilter
-		}
-
-		var images []*models.Image
-		if err := r.WithReadTxn(ctx, func(ctx context.Context) error {
-			var err error
-			images, err = image.Query(ctx, r.Image, filter, findFilter)
-			return err
-		}); err != nil {
-			if !job.IsCancelled(ctx) {
-				logger.Errorf("error querying images for auto-tag: %v", err)
-			}
-			return
-		}
-
-		for _, ss := range images {
-			if job.IsCancelled(ctx) {
-				logger.Info("Stopping auto-tag due to user request")
-				return
-			}
-			taskQueue.Add(fmt.Sprintf("Auto-tagging %s", ss.DisplayName()), func(ctx context.Context) {
-				tt := autoTagImageTask{
-					repository: r,
-					image:      ss,
-					performers: t.performers,
-					studios:    t.studios,
-					tags:       t.tags,
-					cache:      t.cache,
-				}
-				tt.Start(ctx)
-				t.progress.Increment()
-			})
-		}
-
-		if len(images) < batchSize {
-			return
-		}
-
-		lastID = images[len(images)-1].ID
-		processed += len(images)
-		if processed%(batchSize*10) == 0 {
-			logger.Infof("Processed %d images...", processed)
+func (t *autoTagFilesTask) imageIDs(ctx context.Context, lastID int) ([]int, error) {
+	filter := t.makeImageFilter()
+	if lastID != 0 {
+		filter = &models.ImageFilterType{
+			ID: &models.IntCriterionInput{
+				Value:    lastID,
+				Modifier: models.CriterionModifierGreaterThan,
+			},
+			And: filter,
 		}
 	}
+
+	result, err := t.repository.Image.Query(ctx, image.QueryOptions(filter, models.KeysetFindFilter(autoTagBatchSize), false))
+	if err != nil {
+		return nil, err
+	}
+
+	return result.IDs, nil
 }
 
-func (t *autoTagFilesTask) processGalleries(ctx context.Context) {
+func (t *autoTagFilesTask) galleryIDs(ctx context.Context, lastID int) ([]int, error) {
+	filter := t.makeGalleryFilter()
+	if lastID != 0 {
+		filter = &models.GalleryFilterType{
+			ID: &models.IntCriterionInput{
+				Value:    lastID,
+				Modifier: models.CriterionModifierGreaterThan,
+			},
+			And: filter,
+		}
+	}
+
+	galleries, _, err := t.repository.Gallery.Query(ctx, filter, models.KeysetFindFilter(autoTagBatchSize))
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]int, len(galleries))
+	for i, g := range galleries {
+		ids[i] = g.ID
+	}
+
+	return ids, nil
+}
+
+// addProcessed records that n more objects have been auto-tagged.
+func (t *autoTagFilesTask) addProcessed(n int) {
+	t.processedMutex.Lock()
+	defer t.processedMutex.Unlock()
+
+	t.processed += n
+	t.progress.SetProcessed(t.processed)
+}
+
+// processSubjects auto-tags all of one kind of object. The objects are read
+// in batches, in order of their IDs, and the batches are auto-tagged
+// concurrently. It returns once all of them have been auto-tagged, or the
+// job is cancelled.
+func (t *autoTagFilesTask) processSubjects(ctx context.Context, subjects autotag.BulkSubjects, nextIDs autoTagIDsFunc) {
 	if job.IsCancelled(ctx) {
 		return
 	}
 
-	workers := config.GetInstance().GetParallelTasksWithAutoDetection() * 2
-	logger.Infof("Auto-tagging galleries (workers=%d)...", workers)
+	tagger := t.tagger
+	workers := IOBoundParallelism(config.GetInstance())
+	logger.Infof("Auto-tagging %ss (workers=%d)...", subjects.Type, workers)
 
-	const batchSize = 1000
-	const queueSize = batchSize * 4
+	batches := make(chan []int, workers)
 
-	findFilter := models.KeysetFindFilter(batchSize)
-	galleryFilter := t.makeGalleryFilter()
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			defer func() {
+				if p := recover(); p != nil {
+					logger.Errorf("panic while auto-tagging %ss: %v", subjects.Type, p)
+					logger.Errorf(string(debug.Stack()))
+
+					// keep receiving, so that the reader isn't blocked
+					for range batches {
+					}
+				}
+			}()
+
+			worker := tagger.Matcher.NewWorker()
+
+			for ids := range batches {
+				if job.IsCancelled(ctx) {
+					continue
+				}
+
+				if err := tagger.Tag(ctx, worker, subjects, ids); err != nil && !job.IsCancelled(ctx) {
+					logger.Errorf("auto-tag error: %v", err)
+				}
+
+				t.addProcessed(len(ids))
+			}
+		}()
+	}
+
+	// wait for the batches that have been queued to finish
+	defer wg.Wait()
+	defer close(batches)
+
 	r := t.repository
 
-	taskQueue := job.NewTaskQueue(ctx, t.progress, queueSize, make(chan struct{}, workers))
-	defer taskQueue.Close()
+	// each read is of a single batch, and cancellation is checked between
+	// batches: a cancellable context makes the database driver start a
+	// goroutine for every row it reads
+	readCtx := context.WithoutCancel(ctx)
 
-	var lastID, processed int
+	var lastID, queued int
 	for {
-		filter := galleryFilter
-		if lastID != 0 {
-			filter = &models.GalleryFilterType{
-				ID: &models.IntCriterionInput{
-					Value:    lastID,
-					Modifier: models.CriterionModifierGreaterThan,
-				},
-			}
-			filter.And = galleryFilter
+		if job.IsCancelled(ctx) {
+			logger.Info("Stopping auto-tag due to user request")
+			return
 		}
 
-		var galleries []*models.Gallery
-		if err := r.WithReadTxn(ctx, func(ctx context.Context) error {
+		var ids []int
+		if err := r.WithReadTxn(readCtx, func(ctx context.Context) error {
 			var err error
-			galleries, _, err = r.Gallery.Query(ctx, filter, findFilter)
+			ids, err = nextIDs(ctx, lastID)
 			return err
 		}); err != nil {
 			if !job.IsCancelled(ctx) {
-				logger.Errorf("error querying galleries for auto-tag: %v", err)
+				logger.Errorf("error querying %ss for auto-tag: %v", subjects.Type, err)
 			}
 			return
 		}
 
-		for _, ss := range galleries {
-			if job.IsCancelled(ctx) {
-				logger.Info("Stopping auto-tag due to user request")
+		if len(ids) > 0 {
+			select {
+			case batches <- ids:
+			case <-ctx.Done():
 				return
 			}
-			taskQueue.Add(fmt.Sprintf("Auto-tagging %s", ss.DisplayName()), func(ctx context.Context) {
-				tt := autoTagGalleryTask{
-					repository: r,
-					gallery:    ss,
-					performers: t.performers,
-					studios:    t.studios,
-					tags:       t.tags,
-					cache:      t.cache,
-				}
-				tt.Start(ctx)
-				t.progress.Increment()
-			})
 		}
 
-		if len(galleries) < batchSize {
+		if len(ids) < autoTagBatchSize {
 			return
 		}
 
-		lastID = galleries[len(galleries)-1].ID
-		processed += len(galleries)
-		if processed%(batchSize*10) == 0 {
-			logger.Infof("Processed %d galleries...", processed)
+		lastID = ids[len(ids)-1]
+		queued += len(ids)
+		if queued%(autoTagBatchSize*10) == 0 {
+			logger.Infof("Processed %d %ss...", queued, subjects.Type)
 		}
 	}
 }
@@ -809,132 +567,23 @@ func (t *autoTagFilesTask) process(ctx context.Context) {
 		return
 	}
 
-	t.processScenes(ctx)
-	t.processImages(ctx)
-	t.processGalleries(ctx)
-}
-
-type autoTagSceneTask struct {
-	repository models.Repository
-	scene      *models.Scene
-
-	performers bool
-	studios    bool
-	tags       bool
-
-	cache *match.Cache
-}
-
-func (t *autoTagSceneTask) Start(ctx context.Context) {
 	r := t.repository
-	tagger := &autotag.Tagger{TxnManager: r.TxnManager, Cache: t.cache}
 
-	if err := r.WithDB(ctx, func(ctx context.Context) error {
-		if t.scene.Path == "" {
-			// nothing to do
-			return nil
-		}
-
-		if t.performers {
-			if err := tagger.ScenePerformersAtPath(ctx, t.scene, r.Scene, r.Performer); err != nil {
-				return fmt.Errorf("tagging scene performers for %s: %v", t.scene.DisplayName(), err)
-			}
-		}
-		if t.studios {
-			if err := tagger.SceneStudiosAtPath(ctx, t.scene, r.Scene, r.Studio); err != nil {
-				return fmt.Errorf("tagging scene studio for %s: %v", t.scene.DisplayName(), err)
-			}
-		}
-		if t.tags {
-			if err := tagger.SceneTagsAtPath(ctx, t.scene, r.Scene, r.Tag); err != nil {
-				return fmt.Errorf("tagging scene tags for %s: %v", t.scene.DisplayName(), err)
-			}
-		}
-
-		return nil
-	}); err != nil {
-		if !job.IsCancelled(ctx) {
-			logger.Errorf("auto-tag error: %v", err)
-		}
+	scenes, scenesOK := r.Scene.(models.AutoTagBulkReaderWriter)
+	images, imagesOK := r.Image.(models.AutoTagBulkReaderWriter)
+	galleries, galleriesOK := r.Gallery.(models.AutoTagBulkReaderWriter)
+	if !scenesOK || !imagesOK || !galleriesOK {
+		logger.Errorf("auto-tag error: the database does not support auto-tagging in bulk")
+		return
 	}
-}
 
-type autoTagImageTask struct {
-	repository models.Repository
-	image      *models.Image
-
-	performers bool
-	studios    bool
-	tags       bool
-
-	cache *match.Cache
-}
-
-func (t *autoTagImageTask) Start(ctx context.Context) {
-	r := t.repository
-	tagger := &autotag.Tagger{TxnManager: r.TxnManager, Cache: t.cache}
-
-	if err := r.WithDB(ctx, func(ctx context.Context) error {
-		if t.performers {
-			if err := tagger.ImagePerformersAtPath(ctx, t.image, r.Image, r.Performer); err != nil {
-				return fmt.Errorf("tagging image performers for %s: %v", t.image.DisplayName(), err)
-			}
-		}
-		if t.studios {
-			if err := tagger.ImageStudiosAtPath(ctx, t.image, r.Image, r.Studio); err != nil {
-				return fmt.Errorf("tagging image studio for %s: %v", t.image.DisplayName(), err)
-			}
-		}
-		if t.tags {
-			if err := tagger.ImageTagsAtPath(ctx, t.image, r.Image, r.Tag); err != nil {
-				return fmt.Errorf("tagging image tags for %s: %v", t.image.DisplayName(), err)
-			}
-		}
-
-		return nil
-	}); err != nil {
-		if !job.IsCancelled(ctx) {
-			logger.Errorf("auto-tag error: %v", err)
-		}
-	}
-}
-
-type autoTagGalleryTask struct {
-	repository models.Repository
-	gallery    *models.Gallery
-
-	performers bool
-	studios    bool
-	tags       bool
-
-	cache *match.Cache
-}
-
-func (t *autoTagGalleryTask) Start(ctx context.Context) {
-	r := t.repository
-	tagger := &autotag.Tagger{TxnManager: r.TxnManager, Cache: t.cache}
-
-	if err := r.WithDB(ctx, func(ctx context.Context) error {
-		if t.performers {
-			if err := tagger.GalleryPerformersAtPath(ctx, t.gallery, r.Gallery, r.Performer); err != nil {
-				return fmt.Errorf("tagging gallery performers for %s: %v", t.gallery.DisplayName(), err)
-			}
-		}
-		if t.studios {
-			if err := tagger.GalleryStudiosAtPath(ctx, t.gallery, r.Gallery, r.Studio); err != nil {
-				return fmt.Errorf("tagging gallery studio for %s: %v", t.gallery.DisplayName(), err)
-			}
-		}
-		if t.tags {
-			if err := tagger.GalleryTagsAtPath(ctx, t.gallery, r.Gallery, r.Tag); err != nil {
-				return fmt.Errorf("tagging gallery tags for %s: %v", t.gallery.DisplayName(), err)
-			}
-		}
-
-		return nil
-	}); err != nil {
-		if !job.IsCancelled(ctx) {
-			logger.Errorf("auto-tag error: %v", err)
-		}
-	}
+	t.progress.ExecuteTask("Auto-tagging scenes", func() {
+		t.processSubjects(ctx, autotag.SceneSubjects(scenes), t.sceneIDs)
+	})
+	t.progress.ExecuteTask("Auto-tagging images", func() {
+		t.processSubjects(ctx, autotag.ImageSubjects(images), t.imageIDs)
+	})
+	t.progress.ExecuteTask("Auto-tagging galleries", func() {
+		t.processSubjects(ctx, autotag.GallerySubjects(galleries), t.galleryIDs)
+	})
 }

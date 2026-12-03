@@ -5,6 +5,10 @@ libraries without changing its matching semantics. On a library of
 72,269 images and 578 performers (performers-only, idempotent re-run)
 wall time drops from ~69s to ~2.4s.
 
+> The pipeline described under "What changed" has since been replaced by a
+> bulk one that builds on it. See "Bulk pipeline" at the end for what the
+> code does now: the sections before it are the history of the first round.
+
 ## What changed
 
 1. **Goroutine-safe `match.Cache`.** The existing single-letter caches
@@ -145,3 +149,102 @@ the biggest conceptual change; the rest is additive.
 - Use sync.Map instead of LRU for the per-job regexp cache
 - Add autotag benchmark tool (`scripts/bench_autotag.sh`)
 - Autotag uses double the number of automated workers as others
+
+## Bulk pipeline
+
+A second round, measured against the pipeline above on a real library:
+449,878 scenes, images and galleries, 817 performers, 289 studios and 385
+tags, on Apple Silicon.
+
+| Run | Before | After | Speedup |
+|---|---|---|---|
+| All performers, nothing to add | 13.4s | 0.64s | 21× |
+| All performers, studios and tags, nothing to add | 24.3s | 0.79s | 31× |
+| All performers, studios and tags, 637,896 links added | 66.3s | 4.3s | 15× |
+| One performer, 29,215 links added | 5.2s | 0.77s | 7× |
+| One tag, 21,813 links added | 4.9s | 0.64s | 8× |
+| One studio, 701 set | 2.2s | 0.64s | 3× |
+
+For each of the runs that add anything, the database that each build leaves
+behind was compared: the performer and tag links and the studios are
+identical.
+
+### What changed
+
+1. **Names are matched without a regular expression.** `nameMatcher`
+   (`pkg/match/name_matcher.go`) finds a name by searching for it and then
+   checking its boundaries, and gives exactly the results of the regular
+   expression from `nameToRegexp`, including which of several matches is the
+   last. Running the regexp for every candidate against every path was most
+   of the CPU time of a run. A name with a form that it doesn't handle (empty,
+   or with leading, trailing or doubled spaces) is still matched with the
+   regexp. `PathToPerformers`, `PathToStudio` and `PathToTags`, which the
+   scraper uses, match with it too.
+
+2. **Directories are matched once.** `BulkMatcher` (`pkg/match/bulk.go`)
+   holds all of the entities, and matches the directory part of a path once
+   for all of the files in it, then only the base name of each file. This
+   relies on a name not being able to match across a path separator, and on a
+   name only being found where it is a candidate. Entities with a name or
+   alias where that doesn't hold - one containing the path separator, or not
+   beginning with two word characters - are matched against the whole of each
+   path instead. It replaces the preloaded sets and prefix index that `Cache`
+   had.
+
+3. **Objects are loaded and updated a batch at a time.**
+   `models.AutoTagBulkReaderWriter` (`pkg/sqlite/autotag_bulk.go`) loads the
+   path, studio and existing performer and tag IDs of 1,000 objects in three
+   queries, rather than loading each object in full and its relationships
+   one object at a time. What is added to a batch is written in a single
+   transaction using prepared statements, rather than in a transaction, and
+   several statements, for each link. If that transaction fails, the objects
+   in it are updated individually, so that one bad update doesn't lose the
+   rest. `autotag.BulkTagger` (`internal/autotag/bulk.go`) ties these
+   together.
+
+4. **There is one pipeline.** Auto-tagging with specific performers, studios
+   or tags used to search every path once for each of them, with a regular
+   expression run by the database. It now loads just those entities and goes
+   through the files in the same way as auto-tagging with all of them, so its
+   cost no longer grows with the number of entities. The code that it used,
+   and the methods that tagged a single object, are gone: `Tagger`, and
+   `PathToScenesFn`, `PathToImagesFn` and `PathToGalleriesFn`.
+
+5. **The job waits for its workers.** Previously the job could report that it
+   had finished while up to 4,000 queued galleries were still being tagged.
+
+### Behaviour
+
+Matching is unchanged, with these notes:
+
+- Auto-tagging with all entities only looks for an entity where one of its
+  names begins with the same two letters or digits as a word in the path, as
+  it always has. That comes from how candidates were once queried for, and
+  means that a name like "X" or "(foo)" is never found. Auto-tagging with
+  specific entities has never had that limit, and still doesn't:
+  `BulkEntities.CandidatesByPrefix` is what selects between the two.
+- When auto-tagging with several specific studios, a path that matches more
+  than one of them now gets the one whose name is furthest along the path,
+  as it does when auto-tagging with all studios. It used to get whichever
+  was processed first. Nothing in the UI auto-tags with several specific
+  studios.
+
+### Testing
+
+- `pkg/match/name_matcher_test.go`: a table of names and paths with the
+  expected position of the match, and a check against the regular expression
+  for 100,000 random names and paths.
+- `pkg/match/bulk_test.go`: a table of paths with the performers, studio and
+  tags that each is expected to match, for both ways of finding candidates,
+  and a check of random names and paths against a definition of matching
+  written out in the test.
+- `pkg/match/path_semantic_test.go`: tables of expected matches, each run
+  through `PathToPerformers`, `PathToStudio` and `PathToTags` and through a
+  `BulkMatcher`.
+- `internal/autotag/bulk_test.go`: `BulkTagger` with an in-memory store: the
+  generated tables of paths that must and must not match, what is added to
+  objects that already have performers, tags or a studio, and what happens
+  when an update fails.
+- `internal/autotag/integration_test.go` and `bulk_integration_test.go`
+  (integration): `BulkTagger` against a real database, with the expected
+  result for every object.

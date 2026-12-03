@@ -146,6 +146,7 @@ func (r *mutationResolver) MetadataCleanGenerated(ctx context.Context, input tas
 		VideoFileNamingAlgorithm: mgr.Config.GetVideoFileNamingAlgorithm(),
 		Repository:               mgr.Repository,
 		BlobCleaner:              mgr.Repository.Blob,
+		Parallelism:              manager.IOBoundParallelism(mgr.Config),
 	}
 	jobID := mgr.JobManager.Add(ctx, "Cleaning generated files...", t)
 
