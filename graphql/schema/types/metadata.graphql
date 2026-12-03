@@ -230,6 +230,9 @@ input CleanGeneratedInput {
   "Clean image thumbnails/clips without image entries"
   imageThumbnails: Boolean
 
+  "Clean generated gallery covers without gallery entries"
+  galleryCovers: Boolean
+
   "Do a dry run. Don't delete any files"
   dryRun: Boolean
 }

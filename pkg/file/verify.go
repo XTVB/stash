@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/remeh/sizedwaitgroup"
 	"github.com/stashapp/stash/pkg/job"
 	"github.com/stashapp/stash/pkg/logger"
 	"github.com/stashapp/stash/pkg/models"
@@ -21,6 +22,53 @@ type Verifier struct {
 
 	PurgeHandlers []PurgeHandler
 	TrashPath     string
+
+	// Parallelism is the number of files and folders that are checked for
+	// on the filesystem at the same time. They are checked one at a time,
+	// in order, if it is less than 2.
+	Parallelism int
+}
+
+// entryInfo is the result of getting the info for a file or folder from the
+// filesystem.
+type entryInfo struct {
+	info fs.FileInfo
+	err  error
+
+	// accepted is the result of the path filter for a file that exists. It
+	// is not set for folders.
+	accepted bool
+}
+
+// entryInfos gets the info for each of n entries, using get, which must be
+// safe to call concurrently. It returns nil if the context is cancelled.
+//
+// Getting the info is the part of verifying a file that waits on the
+// filesystem, and nothing else about verifying depends on the order that it
+// happens in. Everything that is done with the results is done in order.
+func (s *Verifier) entryInfos(ctx context.Context, n int, get func(i int) entryInfo) []entryInfo {
+	ret := make([]entryInfo, n)
+
+	wg := sizedwaitgroup.New(max(1, s.Parallelism))
+	for i := range ret {
+		if ctx.Err() != nil {
+			break
+		}
+
+		wg.Add()
+		go func() {
+			defer wg.Done()
+			ret[i] = get(i)
+		}()
+	}
+
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	return ret
 }
 
 type missingFileFn func(ctx context.Context, f models.File) (processed bool, err error)
@@ -57,6 +105,7 @@ type VerifyOptions struct {
 
 	// PathFilter are used to determine if a file should be included.
 	// Excluded files are marked for cleaning.
+	// It must be safe for concurrent use.
 	PathFilter PathFilter
 }
 
@@ -218,70 +267,147 @@ func (j *verifyJob) execute(ctx context.Context) error {
 	}
 
 	progress.ExecuteTask(fmt.Sprintf("Purging %d files and folders", j.toDelete.len()), func() {
+		entries := make([]purgeEntry, 0, j.toDelete.len())
 		for _, ff := range j.toDelete.orderedList {
-			if job.IsCancelled(ctx) {
-				return
-			}
-
 			if ff.fileID != 0 {
-				j.purger.deleteFile(ctx, ff.fileID, j.toDelete.fileIDSet[ff.fileID])
+				entries = append(entries, purgeEntry{fileID: ff.fileID, path: j.toDelete.fileIDSet[ff.fileID]})
 			}
 			if ff.folderID != 0 {
-				j.purger.deleteFolder(ctx, ff.folderID, j.toDelete.folderIDSet[ff.folderID])
+				entries = append(entries, purgeEntry{folderID: ff.folderID, path: j.toDelete.folderIDSet[ff.folderID]})
 			}
-
-			progress.Increment()
 		}
+
+		j.purger.deleteAll(ctx, entries, func(purgeEntry) {}, progress.Increment)
 	})
 
 	return nil
 }
 
+// BaseFileFinder is optionally implemented by the file store. It lets the
+// files be read without loading everything about them, and in batches that
+// don't get slower to read the further through the files they are.
+type BaseFileFinder interface {
+	// FindBaseFilesInPaths returns up to limit files that are within any of
+	// the paths, with IDs greater than afterID, in order of their IDs. Only
+	// what is common to all kinds of file needs to be set on them.
+	FindBaseFilesInPaths(ctx context.Context, p []string, includeZipContents bool, afterID models.FileID, limit int) ([]*models.BaseFile, error)
+}
+
 func (j *verifyJob) assessFiles(ctx context.Context) error {
-	progress := j.progress
 	r := j.Repository
 	includeZipContents := !j.options.IgnoreZipFileContents
 
-	return forEachBatch(ctx, r, func(ctx context.Context, offset int) ([]models.File, error) {
-		files, err := r.File.FindAllInPaths(ctx, j.options.Paths, includeZipContents, purgeBatchSize, offset)
-		if err != nil {
-			return nil, fmt.Errorf("error querying for files: %w", err)
-		}
-		return files, nil
-	}, func(files []models.File) (int, error) {
-		for _, f := range files {
-			path := f.Base().Path
-			fileID := f.Base().ID
+	finder, ok := r.File.(BaseFileFinder)
+	if !ok {
+		return forEachBatch(ctx, r, func(ctx context.Context, offset int) ([]models.File, error) {
+			files, err := r.File.FindAllInPaths(ctx, j.options.Paths, includeZipContents, purgeBatchSize, offset)
+			if err != nil {
+				return nil, fmt.Errorf("error querying for files: %w", err)
+			}
+			return files, nil
+		}, func(files []models.File) (int, error) {
+			return purgeBatchSize, j.assessFileBatch(ctx, files)
+		})
+	}
 
-			// short-cut, don't assess if already missing
-			if f.Base().MissingSince != nil {
+	var lastID models.FileID
+	for {
+		if job.IsCancelled(ctx) {
+			return nil
+		}
+
+		// see forEachBatch
+		var found []*models.BaseFile
+		if err := r.WithReadTxn(context.WithoutCancel(ctx), func(ctx context.Context) error {
+			var err error
+			found, err = finder.FindBaseFilesInPaths(ctx, j.options.Paths, includeZipContents, lastID, purgeBatchSize)
+			return err
+		}); err != nil {
+			return fmt.Errorf("error querying for files: %w", err)
+		}
+
+		files := make([]models.File, len(found))
+		for i, f := range found {
+			files[i] = f
+		}
+
+		if err := j.assessFileBatch(ctx, files); err != nil {
+			return err
+		}
+
+		if len(found) != purgeBatchSize {
+			return nil
+		}
+
+		lastID = found[len(found)-1].ID
+	}
+}
+
+// assessFileBatch checks whether each of the files is missing, and handles
+// those that are.
+func (j *verifyJob) assessFileBatch(ctx context.Context, files []models.File) error {
+	progress := j.progress
+
+	// get the info for the files that are going to be assessed, and run the
+	// path filter for those that exist. A file that is skipped below for
+	// another reason has this done for nothing.
+	//
+	// The filter logs why it excludes a file. Running it here means that,
+	// within a batch, those messages aren't in the order of the files.
+	infos := j.entryInfos(ctx, len(files), func(i int) entryInfo {
+		f := files[i]
+		base := f.Base()
+		if base.MissingSince != nil || j.toDelete.has(base.ID) {
+			return entryInfo{}
+		}
+
+		info, err := base.Info(j.FS)
+		ret := entryInfo{info: info, err: err}
+
+		// shouldClean uses the result under the same condition
+		if info != nil && (err == nil || isNotFound(err)) {
+			ret.accepted = j.acceptFile(ctx, f, info)
+		}
+
+		return ret
+	})
+	if infos == nil {
+		// cancelled
+		return nil
+	}
+
+	for i, f := range files {
+		path := f.Base().Path
+		fileID := f.Base().ID
+
+		// short-cut, don't assess if already missing
+		if f.Base().MissingSince != nil {
+			// increment progress, no further processing
+			progress.Increment()
+			continue
+		}
+
+		// skip if already added to delete set
+		// don't increment progress here, as it will be incremented when the file is processed
+		if j.toDelete.has(fileID) {
+			continue
+		}
+
+		var err error
+		progress.ExecuteTask(fmt.Sprintf("Verifying file %s", path), func() {
+			if j.shouldClean(f, infos[i]) {
+				err = j.handleMissingFile(ctx, f)
+			} else {
 				// increment progress, no further processing
 				progress.Increment()
-				continue
 			}
-
-			// skip if already added to delete set
-			// don't increment progress here, as it will be incremented when the file is processed
-			if j.toDelete.has(fileID) {
-				continue
-			}
-
-			var err error
-			progress.ExecuteTask(fmt.Sprintf("Verifying file %s", path), func() {
-				if j.shouldClean(ctx, f) {
-					err = j.handleMissingFile(ctx, f)
-				} else {
-					// increment progress, no further processing
-					progress.Increment()
-				}
-			})
-			if err != nil {
-				return 0, err
-			}
+		})
+		if err != nil {
+			return err
 		}
+	}
 
-		return purgeBatchSize, nil
-	})
+	return nil
 }
 
 // handleMissingFile handles a missing file, along with any files and folders contained in it if it is a zip file.
@@ -355,7 +481,22 @@ func (j *verifyJob) assessFolders(ctx context.Context) error {
 		}
 		return folders, nil
 	}, func(folders []*models.Folder) (int, error) {
-		for _, f := range folders {
+		// see assessFiles
+		infos := j.entryInfos(ctx, len(folders), func(i int) entryInfo {
+			f := folders[i]
+			if f.MissingSince != nil || j.toDelete.hasFolder(f.ID) {
+				return entryInfo{}
+			}
+
+			info, err := f.Info(j.FS)
+			return entryInfo{info: info, err: err}
+		})
+		if infos == nil {
+			// cancelled
+			return 0, nil
+		}
+
+		for i, f := range folders {
 			path := f.Path
 			folderID := f.ID
 
@@ -374,7 +515,7 @@ func (j *verifyJob) assessFolders(ctx context.Context) error {
 
 			var err error
 			progress.ExecuteTask(fmt.Sprintf("Verifying folder %s", path), func() {
-				if j.shouldCleanFolder(ctx, f) {
+				if j.shouldCleanFolder(ctx, f, infos[i]) {
 					err = j.handleMissingFolder(ctx, f)
 				} else {
 					// increment progress, no further processing
@@ -441,10 +582,13 @@ func isNotFound(err error) bool {
 			errors.As(err, &pathErr))
 }
 
-func (j *verifyJob) shouldClean(ctx context.Context, f models.File) bool {
+// shouldClean returns true if the file should be marked as missing. fsInfo is
+// the result of getting its info from the filesystem, and of running the
+// path filter if it exists.
+func (j *verifyJob) shouldClean(f models.File, fsInfo entryInfo) bool {
 	path := f.Base().Path
 
-	info, err := f.Base().Info(j.FS)
+	info, err := fsInfo.info, fsInfo.err
 	if err != nil && !isNotFound(err) {
 		logger.Errorf("error getting file info for %q, not cleaning: %v", path, err)
 		return false
@@ -456,9 +600,12 @@ func (j *verifyJob) shouldClean(ctx context.Context, f models.File) bool {
 		return true
 	}
 
-	// run through path filter, if returns false then the file should be cleaned
-	filter := j.options.PathFilter
+	return !fsInfo.accepted
+}
 
+// acceptFile runs the path filter for a file that exists. It returns false if
+// the file should be cleaned.
+func (j *verifyJob) acceptFile(ctx context.Context, f models.File, info fs.FileInfo) bool {
 	// need to get the zip file path if present
 	zipFilePath := ""
 	if f.Base().ZipFile != nil {
@@ -466,13 +613,15 @@ func (j *verifyJob) shouldClean(ctx context.Context, f models.File) bool {
 	}
 
 	// don't log anything - assume filter will have logged the reason
-	return !filter.Accept(ctx, path, info, zipFilePath)
+	return j.options.PathFilter.Accept(ctx, f.Base().Path, info, zipFilePath)
 }
 
-func (j *verifyJob) shouldCleanFolder(ctx context.Context, f *models.Folder) bool {
+// shouldCleanFolder returns true if the folder should be marked as missing.
+// fsInfo is the result of getting its info from the filesystem.
+func (j *verifyJob) shouldCleanFolder(ctx context.Context, f *models.Folder, fsInfo entryInfo) bool {
 	path := f.Path
 
-	info, err := f.Info(j.FS)
+	info, err := fsInfo.info, fsInfo.err
 
 	if err != nil && !isNotFound(err) {
 		logger.Errorf("error getting folder info for %q, not cleaning: %v", path, err)

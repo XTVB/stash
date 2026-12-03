@@ -51,6 +51,11 @@ func (d *Decorator) Decorate(ctx context.Context, fs models.FS, f models.File) (
 		return decorateFallback(fs, f)
 	}
 
+	// JPEG and PNG images don't need to be probed
+	if ret, ok := decorateStill(fs, f); ok {
+		return ret, nil
+	}
+
 	probe, err := d.FFProbe.NewVideoFile(base.Path)
 	if err != nil {
 		logger.Warnf("File %q could not be read with ffprobe: %s, assuming ImageFile", base.Path, err)

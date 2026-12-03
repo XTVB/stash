@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stashapp/stash/internal/manager/config"
+	"github.com/stashapp/stash/pkg/match"
 	"github.com/stashapp/stash/pkg/models"
 	"github.com/stashapp/stash/pkg/sqlite"
 	"github.com/stashapp/stash/pkg/txn"
@@ -22,7 +23,6 @@ import (
 	_ "github.com/stashapp/stash/pkg/sqlite/migrations"
 )
 
-const testName = "Foo's Bar"
 const existingStudioName = "ExistingStudio"
 
 const existingStudioSceneName = testName + ".dontChangeStudio.mp4"
@@ -538,6 +538,92 @@ func populateDB() error {
 	return nil
 }
 
+// bulkTestSelection holds the performers, studios and tags to auto-tag with.
+type bulkTestSelection struct {
+	performers []*models.Performer
+	studios    []*models.Studio
+	tags       []*models.Tag
+}
+
+// bulkTagTest auto-tags all of the objects of a kind with the selected
+// performers, studios and tags, in the way that the auto-tag task does when
+// it is given specific ones.
+func bulkTagTest(t *testing.T, kind string, selection bulkTestSelection) {
+	t.Helper()
+
+	entities := match.BulkEntities{Performers: selection.performers}
+
+	var (
+		subjects BulkSubjects
+		ids      []int
+	)
+
+	if err := withDB(func(ctx context.Context) error {
+		var err error
+		if entities.Studios, err = match.WithStudioAliases(ctx, r.Studio, selection.studios); err != nil {
+			return err
+		}
+		if entities.Tags, err = match.WithTagAliases(ctx, r.Tag, selection.tags); err != nil {
+			return err
+		}
+
+		switch kind {
+		case "scene":
+			subjects = SceneSubjects(r.Scene.(models.AutoTagBulkReaderWriter))
+			scenes, err := r.Scene.All(ctx)
+			if err != nil {
+				return err
+			}
+			for _, o := range scenes {
+				// organized objects are not auto-tagged
+				if !o.Organized {
+					ids = append(ids, o.ID)
+				}
+			}
+		case "image":
+			subjects = ImageSubjects(r.Image.(models.AutoTagBulkReaderWriter))
+			images, err := r.Image.All(ctx)
+			if err != nil {
+				return err
+			}
+			for _, o := range images {
+				// organized objects are not auto-tagged
+				if !o.Organized {
+					ids = append(ids, o.ID)
+				}
+			}
+		case "gallery":
+			subjects = GallerySubjects(r.Gallery.(models.AutoTagBulkReaderWriter))
+			galleries, err := r.Gallery.All(ctx)
+			if err != nil {
+				return err
+			}
+			for _, o := range galleries {
+				// organized objects are not auto-tagged
+				if !o.Organized {
+					ids = append(ids, o.ID)
+				}
+			}
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatalf("Error preparing to auto-tag: %s", err)
+	}
+
+	tagger := &BulkTagger{
+		TxnManager: db,
+		Matcher:    match.NewBulkMatcher(entities),
+		Performers: len(entities.Performers) > 0,
+		Studios:    len(entities.Studios) > 0,
+		Tags:       len(entities.Tags) > 0,
+	}
+
+	if err := tagger.Tag(testCtx, tagger.Matcher.NewWorker(), subjects, ids); err != nil {
+		t.Errorf("Error auto-tagging: %s", err)
+	}
+}
+
 func TestParsePerformerScenes(t *testing.T) {
 	var performers []*models.Performer
 	if err := withTxn(func(ctx context.Context) error {
@@ -549,20 +635,7 @@ func TestParsePerformerScenes(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, p := range performers {
-		if err := withDB(func(ctx context.Context) error {
-			if err := p.LoadAliases(ctx, r.Performer); err != nil {
-				return err
-			}
-			return tagger.PerformerScenes(ctx, p, nil, r.Scene)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "scene", bulkTestSelection{performers: performers})
 
 	// verify that scenes were tagged correctly
 	withTxn(func(ctx context.Context) error {
@@ -603,22 +676,7 @@ func TestParseStudioScenes(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, s := range studios {
-		if err := withDB(func(ctx context.Context) error {
-			aliases, err := r.Studio.GetAliases(ctx, s.ID)
-			if err != nil {
-				return err
-			}
-
-			return tagger.StudioScenes(ctx, s, nil, aliases, r.Scene)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "scene", bulkTestSelection{studios: studios})
 
 	// verify that scenes were tagged correctly
 	withTxn(func(ctx context.Context) error {
@@ -663,22 +721,7 @@ func TestParseTagScenes(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, s := range tags {
-		if err := withDB(func(ctx context.Context) error {
-			aliases, err := r.Tag.GetAliases(ctx, s.ID)
-			if err != nil {
-				return err
-			}
-
-			return tagger.TagScenes(ctx, s, nil, aliases, r.Scene)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "scene", bulkTestSelection{tags: tags})
 
 	// verify that scenes were tagged correctly
 	withTxn(func(ctx context.Context) error {
@@ -719,20 +762,7 @@ func TestParsePerformerImages(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, p := range performers {
-		if err := withDB(func(ctx context.Context) error {
-			if err := p.LoadAliases(ctx, r.Performer); err != nil {
-				return err
-			}
-			return tagger.PerformerImages(ctx, p, nil, r.Image)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "image", bulkTestSelection{performers: performers})
 
 	// verify that images were tagged correctly
 	withTxn(func(ctx context.Context) error {
@@ -774,22 +804,7 @@ func TestParseStudioImages(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, s := range studios {
-		if err := withDB(func(ctx context.Context) error {
-			aliases, err := r.Studio.GetAliases(ctx, s.ID)
-			if err != nil {
-				return err
-			}
-
-			return tagger.StudioImages(ctx, s, nil, aliases, r.Image)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "image", bulkTestSelection{studios: studios})
 
 	// verify that images were tagged correctly
 	withTxn(func(ctx context.Context) error {
@@ -834,22 +849,7 @@ func TestParseTagImages(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, s := range tags {
-		if err := withDB(func(ctx context.Context) error {
-			aliases, err := r.Tag.GetAliases(ctx, s.ID)
-			if err != nil {
-				return err
-			}
-
-			return tagger.TagImages(ctx, s, nil, aliases, r.Image)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "image", bulkTestSelection{tags: tags})
 
 	// verify that images were tagged correctly
 	withTxn(func(ctx context.Context) error {
@@ -891,20 +891,7 @@ func TestParsePerformerGalleries(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, p := range performers {
-		if err := withDB(func(ctx context.Context) error {
-			if err := p.LoadAliases(ctx, r.Performer); err != nil {
-				return err
-			}
-			return tagger.PerformerGalleries(ctx, p, nil, r.Gallery)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "gallery", bulkTestSelection{performers: performers})
 
 	// verify that galleries were tagged correctly
 	withTxn(func(ctx context.Context) error {
@@ -946,22 +933,7 @@ func TestParseStudioGalleries(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, s := range studios {
-		if err := withDB(func(ctx context.Context) error {
-			aliases, err := r.Studio.GetAliases(ctx, s.ID)
-			if err != nil {
-				return err
-			}
-
-			return tagger.StudioGalleries(ctx, s, nil, aliases, r.Gallery)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "gallery", bulkTestSelection{studios: studios})
 
 	// verify that galleries were tagged correctly
 	withTxn(func(ctx context.Context) error {
@@ -1006,22 +978,7 @@ func TestParseTagGalleries(t *testing.T) {
 		return
 	}
 
-	tagger := Tagger{
-		TxnManager: db,
-	}
-
-	for _, s := range tags {
-		if err := withDB(func(ctx context.Context) error {
-			aliases, err := r.Tag.GetAliases(ctx, s.ID)
-			if err != nil {
-				return err
-			}
-
-			return tagger.TagGalleries(ctx, s, nil, aliases, r.Gallery)
-		}); err != nil {
-			t.Errorf("Error auto-tagging performers: %s", err)
-		}
-	}
+	bulkTagTest(t, "gallery", bulkTestSelection{tags: tags})
 
 	// verify that galleries were tagged correctly
 	withTxn(func(ctx context.Context) error {

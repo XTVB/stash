@@ -555,6 +555,8 @@
       "clean_generated": {
         "blob_files": "Blob files",
         "description": "Removes generated files without a corresponding database entry.",
+        "gallery_covers": "Gallery covers",
+        "gallery_covers_desc": "Generated contact-sheet covers",
         "image_thumbnails": "Image thumbnails",
         "image_thumbnails_desc": "Image thumbnails and clips",
         "markers": "Marker previews",

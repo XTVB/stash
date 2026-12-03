@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/99designs/gqlgen/graphql/handler/lru"
@@ -39,7 +40,11 @@ type ScanJob struct {
 	subscriptions   *subscriptionManager
 
 	fileQueue chan file.ScannedFile
-	count     int
+	// count is the number of files found by the walk
+	count atomic.Int64
+	// unchanged is the number of those files that were found to be
+	// unchanged, and so were not queued
+	unchanged atomic.Int64
 
 	unmatchedCaptionFiles utils.MutexField[[]string]
 }
@@ -104,16 +109,15 @@ func (j *ScanJob) runJob(ctx context.Context, paths []string, nTasks int, progre
 			}
 		}()
 
-		if err := j.queueFiles(ctx, paths, progress); err != nil {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
+		j.queueFiles(ctx, paths, progress)
 
-			logger.Errorf("error queuing files for scan: %v", err)
+		if ctx.Err() != nil {
 			return
 		}
 
-		logger.Infof("Finished adding files to queue. %d files queued", j.count)
+		count := j.count.Load()
+		unchanged := j.unchanged.Load()
+		logger.Infof("Finished walking directory tree. %d files found: %d unchanged, %d queued", count, unchanged, count-unchanged)
 	}()
 
 	defer wg.Wait()
@@ -123,27 +127,60 @@ func (j *ScanJob) runJob(ctx context.Context, paths []string, nTasks int, progre
 
 const scanQueueSize = 200000
 
-func (j *ScanJob) queueFiles(ctx context.Context, paths []string, progress *job.Progress) error {
-	fs := &file.OsFS{}
-
+// queueFiles walks the paths, queuing the files that need to be scanned.
+// Files that are found to be unchanged during the walk are not queued.
+func (j *ScanJob) queueFiles(ctx context.Context, paths []string, progress *job.Progress) {
 	defer func() {
 		close(j.fileQueue)
 
-		progress.AddTotal(j.count)
+		progress.AddTotal(int(j.count.Load()))
 		progress.Definite()
 	}()
 
-	var err error
-	progress.ExecuteTask("Walking directory tree", func() {
-		for _, p := range paths {
-			err = file.SymWalk(fs, p, j.queueFileFunc(ctx, fs, nil, progress))
-			if err != nil {
-				return
-			}
-		}
-	})
+	w := &scanWalker{
+		j:        j,
+		ctx:      ctx,
+		fs:       &file.OsFS{},
+		progress: progress,
+	}
 
-	return err
+	progress.ExecuteTask("Walking directory tree", func() {
+		w.walk(paths, IOBoundParallelism(config.GetInstance()))
+	})
+}
+
+// handleCaptionFile associates a caption file with its video file. If the
+// video file isn't known yet, the caption file is remembered so that it can
+// be associated once the video file has been scanned.
+func (j *ScanJob) handleCaptionFile(ctx context.Context, path string) {
+	fileRepo := j.scanner.Repository.File
+	matched := video.AssociateCaptions(ctx, path, j.scanner.Repository.TxnManager, fileRepo, fileRepo)
+
+	if !matched {
+		logger.Debugf("No matching video file found for caption file %s", path)
+		j.unmatchedCaptionFiles.SetFunc(func(files []string) []string {
+			return append(files, path)
+		})
+	}
+}
+
+// handleUnchangedFile does what handleFile does for a file that the scanner
+// found to be unchanged.
+func (j *ScanJob) handleUnchangedFile(ctx context.Context, f models.File) {
+	// clean captions - scene handler handles this as well, but
+	// unchanged files aren't processed by the scene handler
+	videoFile, _ := f.(*models.VideoFile)
+	if videoFile == nil {
+		return
+	}
+
+	txnMgr := j.scanner.Repository.TxnManager
+	fileRepo := j.scanner.Repository.File
+	if err := txn.WithDatabase(ctx, txnMgr, func(ctx context.Context) error {
+		return video.CleanCaptions(ctx, videoFile, txnMgr, fileRepo)
+	}); err != nil {
+		logger.Errorf("Error cleaning captions: %v", err)
+	}
 }
 
 func makeScannedFile(f models.FS, path string, info fs.FileInfo, zipFile *file.ScannedFile) (*file.ScannedFile, error) {
@@ -215,7 +252,36 @@ func (j *ScanJob) scanFile(ctx context.Context, path string) (models.File, error
 	return r.File, nil
 }
 
-func (j *ScanJob) queueFileFunc(ctx context.Context, f models.FS, zipFile *file.ScannedFile, progress *job.Progress) fs.WalkDirFunc {
+// acceptEntry returns the file to scan for a directory entry, or nil if the
+// entry is not part of the scan. Caption files are not scanned, but are
+// handled here.
+func (j *ScanJob) acceptEntry(ctx context.Context, f models.FS, path string, info fs.FileInfo, zipFile *file.ScannedFile) (*file.ScannedFile, error) {
+	zipFilePath := ""
+	if zipFile != nil {
+		zipFilePath = zipFile.Path
+	}
+
+	if !j.scanner.AcceptEntry(ctx, path, info, zipFilePath) {
+		switch {
+		case info.IsDir():
+			logger.Debugf("Skipping directory %s", path)
+		case fsutil.MatchExtension(path, video.CaptionExts):
+			// we don't include caption files in the file scan, but we do need
+			// to handle them
+			j.handleCaptionFile(ctx, path)
+		default:
+			logger.Debugf("Skipping file %s", path)
+		}
+
+		return nil, nil
+	}
+
+	return makeScannedFile(f, path, info, zipFile)
+}
+
+// scanZipEntryFunc returns the function that scans each entry of a zip file
+// as it is walked. The entries are handled immediately rather than queued.
+func (j *ScanJob) scanZipEntryFunc(ctx context.Context, zipFS models.FS, zipFile *file.ScannedFile, progress *job.Progress) fs.WalkDirFunc {
 	return func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			// don't let errors prevent scanning
@@ -233,44 +299,20 @@ func (j *ScanJob) queueFileFunc(ctx context.Context, f models.FS, zipFile *file.
 			return nil
 		}
 
-		zipFilePath := ""
-		if zipFile != nil {
-			zipFilePath = zipFile.Path
-		}
-
-		if !j.scanner.AcceptEntry(ctx, path, info, zipFilePath) {
-			if info.IsDir() {
-				logger.Debugf("Skipping directory %s", path)
-				return fs.SkipDir
-			}
-
-			// we don't include caption files in the file scan, but we do need
-			// to handle them
-			if fsutil.MatchExtension(path, video.CaptionExts) {
-				fileRepo := j.scanner.Repository.File
-				matched := video.AssociateCaptions(ctx, path, j.scanner.Repository.TxnManager, fileRepo, fileRepo)
-
-				if !matched {
-					logger.Debugf("No matching video file found for caption file %s", path)
-					j.unmatchedCaptionFiles.SetFunc(func(files []string) []string {
-						return append(files, path)
-					})
-				}
-
-				return nil
-			}
-
-			logger.Debugf("Skipping file %s", path)
-			return nil
-		}
-
-		ff, err := makeScannedFile(f, path, info, zipFile)
+		ff, err := j.acceptEntry(ctx, zipFS, path, info, zipFile)
 		if err != nil {
 			return err
 		}
 
+		if ff == nil {
+			if info.IsDir() {
+				return fs.SkipDir
+			}
+
+			return nil
+		}
+
 		if info.IsDir() {
-			// handle folders immediately
 			if err := j.handleFolder(ctx, *ff, progress); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					logger.Errorf("error processing %q: %v", path, err)
@@ -283,25 +325,15 @@ func (j *ScanJob) queueFileFunc(ctx context.Context, f models.FS, zipFile *file.
 			return nil
 		}
 
-		// if zip file is present, we handle immediately
-		if zipFile != nil {
-			progress.ExecuteTask("Scanning "+path, func() {
-				// don't increment progress in zip files
-				if err := j.handleFile(ctx, *ff, nil); err != nil {
-					if !errors.Is(err, context.Canceled) {
-						logger.Errorf("error processing %q: %v", path, err)
-					}
-					// don't return an error, just skip the file
+		progress.ExecuteTask("Scanning "+path, func() {
+			// don't increment progress in zip files
+			if err := j.handleFile(ctx, *ff, nil); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					logger.Errorf("error processing %q: %v", path, err)
 				}
-			})
-
-			return nil
-		}
-
-		logger.Tracef("Queueing file %s for scanning", path)
-		j.fileQueue <- *ff
-
-		j.count++
+				// don't return an error, just skip the file
+			}
+		})
 
 		return nil
 	}
@@ -406,20 +438,8 @@ func (j *ScanJob) handleFile(ctx context.Context, f file.ScannedFile, progress *
 		}
 	}
 
-	// clean captions - scene handler handles this as well, but
-	// unchanged files aren't processed by the scene handler
 	if r.IsUnchanged() {
-		videoFile, _ := r.File.(*models.VideoFile)
-
-		if videoFile != nil {
-			txnMgr := j.scanner.Repository.TxnManager
-			fileRepo := j.scanner.Repository.File
-			if err := txn.WithDatabase(ctx, txnMgr, func(ctx context.Context) error {
-				return video.CleanCaptions(ctx, videoFile, txnMgr, fileRepo)
-			}); err != nil {
-				logger.Errorf("Error cleaning captions: %v", err)
-			}
-		}
+		j.handleUnchangedFile(ctx, r.File)
 	}
 
 	// handle rename should have already handled the contents of the zip file
@@ -464,21 +484,7 @@ func (j *ScanJob) scanZipFile(ctx context.Context, f file.ScannedFile, progress 
 
 	defer zipFS.Close()
 
-	return file.SymWalk(zipFS, f.Path, j.queueFileFunc(ctx, zipFS, &f, progress))
-}
-
-type extensionConfig struct {
-	vidExt []string
-	imgExt []string
-	zipExt []string
-}
-
-func newExtensionConfig(c *config.Config) extensionConfig {
-	return extensionConfig{
-		vidExt: c.GetVideoExtensions(),
-		imgExt: c.GetImageExtensions(),
-		zipExt: c.GetGalleryExtensions(),
-	}
+	return file.SymWalk(zipFS, f.Path, j.scanZipEntryFunc(ctx, zipFS, &f, progress))
 }
 
 type fileCounter interface {
@@ -497,36 +503,122 @@ type sceneFinder interface {
 
 // handlerRequiredFilter returns true if a File's handler needs to be executed despite the file not being updated.
 type handlerRequiredFilter struct {
-	extensionConfig
+	*fileClassifier
 	txnManager    txn.Manager
 	SceneFinder   sceneFinder
 	ImageFinder   fileCounter
 	GalleryFinder galleryFinder
+
+	// AssociationGetter is used to answer for a whole folder at once. If
+	// nil, the filter can only answer per file.
+	AssociationGetter models.FolderFileAssociationGetter
 
 	FolderCache *lru.LRU[bool]
 
 	videoFileNamingAlgorithm models.HashAlgorithm
 }
 
-func newHandlerRequiredFilter(c *config.Config, repo models.Repository) *handlerRequiredFilter {
+func newHandlerRequiredFilter(c *config.Config, repo models.Repository, classifier *fileClassifier) *handlerRequiredFilter {
 	processes := c.GetParallelTasksWithAutoDetection()
 
+	// optional: only the sqlite file store provides this
+	associationGetter, _ := repo.File.(models.FolderFileAssociationGetter)
+
 	return &handlerRequiredFilter{
-		extensionConfig:          newExtensionConfig(c),
+		fileClassifier:           classifier,
 		txnManager:               repo.TxnManager,
 		SceneFinder:              repo.Scene,
 		ImageFinder:              repo.Image,
 		GalleryFinder:            repo.Gallery,
+		AssociationGetter:        associationGetter,
 		FolderCache:              lru.New[bool](processes * 2),
 		videoFileNamingAlgorithm: c.GetVideoFileNamingAlgorithm(),
 	}
 }
 
+// createFolderGallery returns true if images in the directory should have a
+// folder-based gallery.
+func (f *handlerRequiredFilter) createFolderGallery(dir string) bool {
+	if instance.Config.GetCreateGalleriesFromFolders() {
+		return true
+	}
+
+	// #4611 - check for presence of .forcegallery
+	exists, _ := fsutil.FileExists(filepath.Join(dir, ".forcegallery"))
+	return exists
+}
+
+// ForFolder implements file.FolderScopedFilter. The returned filter answers
+// for the files in the folder without querying the database per file.
+//
+// Accept runs the handler for only the first image it sees in a folder that
+// is missing its gallery, by remembering the folder. The returned filter does
+// not track that: it accepts every image in such a folder, which leaves the
+// decision for each of them to Accept.
+func (f *handlerRequiredFilter) ForFolder(ctx context.Context, folder *models.Folder) (file.Filter, error) {
+	if f.AssociationGetter == nil {
+		return f, nil
+	}
+
+	associations, err := f.AssociationGetter.GetFolderFileAssociations(ctx, folder.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	return &folderHandlerRequiredFilter{
+		parent:       f,
+		associations: associations,
+		missingFolderGallery: sync.OnceValue(func() bool {
+			return !associations.HasFolderGallery && f.createFolderGallery(folder.Path)
+		}),
+	}, nil
+}
+
+// folderHandlerRequiredFilter is the handlerRequiredFilter for the files in a
+// single folder. See handlerRequiredFilter.ForFolder.
+type folderHandlerRequiredFilter struct {
+	parent       *handlerRequiredFilter
+	associations *models.FolderFileAssociations
+
+	// missingFolderGallery returns true if the folder should have a
+	// folder-based gallery, and does not. Finding out can mean looking on the
+	// filesystem, so it is only done if an image needs to know.
+	missingFolderGallery func() bool
+}
+
+func (f *folderHandlerRequiredFilter) Accept(ctx context.Context, ff models.File) bool {
+	base := ff.Base()
+	path := base.Path
+
+	// the order of these cases matches handlerRequiredFilter.Accept
+	var associated map[models.FileID]struct{}
+	isImageFile := false
+
+	switch {
+	case f.parent.useAsVideo(path):
+		associated = f.associations.SceneFiles
+	case f.parent.useAsImage(path):
+		isImageFile = true
+		associated = f.associations.ImageFiles
+	case f.parent.isZip(path):
+		associated = f.associations.GalleryFiles
+	default:
+		return false
+	}
+
+	// execute handler if there are no related objects
+	if _, found := associated[base.ID]; !found {
+		return true
+	}
+
+	return isImageFile && base.ZipFileID == nil && f.missingFolderGallery()
+}
+
 func (f *handlerRequiredFilter) Accept(ctx context.Context, ff models.File) bool {
 	path := ff.Base().Path
-	isVideoFile := useAsVideo(path)
-	isImageFile := useAsImage(path)
-	isZipFile := fsutil.MatchExtension(path, f.zipExt)
+	isVideoFile := f.useAsVideo(path)
+	isImageFile := f.useAsImage(path)
+	isZipFile := f.isZip(path)
 
 	var counter fileCounter
 
@@ -570,16 +662,7 @@ func (f *handlerRequiredFilter) Accept(ctx context.Context, ff models.File) bool
 
 		f.FolderCache.Add(ctx, ff.Base().ParentFolderID.String(), true)
 
-		createGallery := instance.Config.GetCreateGalleriesFromFolders()
-		if !createGallery {
-			// check for presence of .forcegallery
-			forceGalleryPath := filepath.Join(filepath.Dir(path), ".forcegallery")
-			if exists, _ := fsutil.FileExists(forceGalleryPath); exists {
-				createGallery = true
-			}
-		}
-
-		if !createGallery {
+		if !f.createFolderGallery(filepath.Dir(path)) {
 			return false
 		}
 
@@ -595,10 +678,10 @@ func (f *handlerRequiredFilter) Accept(ctx context.Context, ff models.File) bool
 }
 
 type scanFilter struct {
-	extensionConfig
+	// fileClassifier also holds the stash paths
+	*fileClassifier
 	txnManager txn.Manager
 
-	stashPaths        config.StashConfigs
 	generatedPath     string
 	excludePaths      []string
 	videoExcludeRegex []*regexp.Regexp
@@ -607,11 +690,10 @@ type scanFilter struct {
 	stashIgnoreFilter *file.StashIgnoreFilter
 }
 
-func newScanFilter(c *config.Config, repo models.Repository, minModTime time.Time, excludePaths []string) *scanFilter {
+func newScanFilter(c *config.Config, repo models.Repository, minModTime time.Time, excludePaths []string, classifier *fileClassifier) *scanFilter {
 	return &scanFilter{
-		extensionConfig:   newExtensionConfig(c),
+		fileClassifier:    classifier,
 		txnManager:        repo.TxnManager,
-		stashPaths:        c.GetStashPaths(),
 		generatedPath:     c.GetGeneratedPath(),
 		excludePaths:      excludePaths,
 		videoExcludeRegex: generateRegexps(c.GetExcludes()),
@@ -651,9 +733,9 @@ func (f *scanFilter) Accept(ctx context.Context, path string, info fs.FileInfo, 
 		return false
 	}
 
-	isVideoFile := useAsVideo(path)
-	isImageFile := useAsImage(path)
-	isZipFile := fsutil.MatchExtension(path, f.zipExt)
+	isVideoFile := f.useAsVideo(path)
+	isImageFile := f.useAsImage(path)
+	isZipFile := f.isZip(path)
 
 	if !info.IsDir() && !isVideoFile && !isImageFile && !isZipFile {
 		logger.Debugf("Skipping %s as it does not match any known file extensions", path)
@@ -693,27 +775,16 @@ func (c *scanConfig) GetCreateGalleriesFromFolders() bool {
 	return c.createGalleriesFromFolders
 }
 
-func videoFileFilter(ctx context.Context, f models.File) bool {
-	return useAsVideo(f.Base().Path)
-}
-
-func imageFileFilter(ctx context.Context, f models.File) bool {
-	return useAsImage(f.Base().Path)
-}
-
-func galleryFileFilter(ctx context.Context, f models.File) bool {
-	return isZip(f.Base().Basename)
-}
-
 func getScanHandlers(options ScanGenerateOptions, taskQueue *job.TaskQueue) []file.Handler {
 	mgr := GetInstance()
 	c := mgr.Config
 	r := mgr.Repository
 	pluginCache := mgr.PluginCache
+	classifier := newFileClassifier(c)
 
 	return []file.Handler{
 		&file.FilteredHandler{
-			Filter: file.FilterFunc(imageFileFilter),
+			Filter: file.FilterFunc(classifier.imageFileFilter),
 			Handler: &image.ScanHandler{
 				CreatorUpdater:     r.Image,
 				GalleryFinder:      r.Gallery,
@@ -733,7 +804,7 @@ func getScanHandlers(options ScanGenerateOptions, taskQueue *job.TaskQueue) []fi
 			},
 		},
 		&file.FilteredHandler{
-			Filter: file.FilterFunc(galleryFileFilter),
+			Filter: file.FilterFunc(classifier.galleryFileFilter),
 			Handler: &gallery.ScanHandler{
 				CreatorUpdater:     r.Gallery,
 				SceneFinderUpdater: r.Scene,
@@ -742,7 +813,7 @@ func getScanHandlers(options ScanGenerateOptions, taskQueue *job.TaskQueue) []fi
 			},
 		},
 		&file.FilteredHandler{
-			Filter: file.FilterFunc(videoFileFilter),
+			Filter: file.FilterFunc(classifier.videoFileFilter),
 			Handler: &scene.ScanHandler{
 				CreatorUpdater:       r.Scene,
 				GalleryFinderUpdater: r.Gallery,

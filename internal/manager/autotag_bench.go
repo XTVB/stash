@@ -24,6 +24,22 @@ func RunAutoTagFilesForBench(
 	paths []string,
 	performers, studios, tags bool,
 ) {
-	j := &autoTagJob{repository: repo}
-	j.autoTagFiles(ctx, progress, paths, performers, studios, tags)
+	// all of each kind that is included
+	all := func(include bool) []string {
+		if !include {
+			return nil
+		}
+		return []string{autoTagWildcard}
+	}
+
+	j := &autoTagJob{
+		repository: repo,
+		input: AutoTagMetadataInput{
+			Paths:      paths,
+			Performers: all(performers),
+			Studios:    all(studios),
+			Tags:       all(tags),
+		},
+	}
+	j.autoTag(ctx, progress)
 }

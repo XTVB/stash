@@ -53,3 +53,11 @@ type PurgeHandler interface {
 	HandleFile(ctx context.Context, fileDeleter *Deleter, fileID models.FileID) error
 	HandleFolder(ctx context.Context, fileDeleter *Deleter, folderID models.FolderID) error
 }
+
+// PurgePreparer is optionally implemented by a PurgeHandler. PrepareFiles is
+// called, within the transaction, before HandleFile is called for each of the
+// files, to let the handler load what it needs to know about all of them at
+// once.
+type PurgePreparer interface {
+	PrepareFiles(ctx context.Context, fileIDs []models.FileID) error
+}

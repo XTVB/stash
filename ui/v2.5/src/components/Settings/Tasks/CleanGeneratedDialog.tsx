@@ -57,6 +57,13 @@ const CleanGeneratedOptions: React.FC<{
         onChange={(v) => setOptions({ imageThumbnails: v })}
       />
       <BooleanSetting
+        id="clean-generated-gallery-covers"
+        checked={options.galleryCovers ?? false}
+        headingID="config.tasks.clean_generated.gallery_covers"
+        subHeadingID="config.tasks.clean_generated.gallery_covers_desc"
+        onChange={(v) => setOptions({ galleryCovers: v })}
+      />
+      <BooleanSetting
         id="clean-generated-dryrun"
         checked={options.dryRun ?? false}
         headingID="config.tasks.only_dry_run"
@@ -75,6 +82,7 @@ export const CleanGeneratedDialog: React.FC<{
 
   const [options, setOptions] = useState<GQL.CleanGeneratedInput>({
     blobFiles: true,
+    galleryCovers: true,
     imageThumbnails: true,
     markers: true,
     screenshots: true,
@@ -86,7 +94,8 @@ export const CleanGeneratedDialog: React.FC<{
   useEffect(() => {
     const defaults = ui.taskDefaults?.cleanGenerated;
     if (defaults) {
-      setOptions(defaults);
+      // keep the default for any option that was added since these were saved
+      setOptions((o) => ({ ...o, ...defaults }));
     }
   }, [ui?.taskDefaults?.cleanGenerated]);
 

@@ -71,8 +71,7 @@ type verifyFilter struct {
 func newVerifyFilter(c *config.Config) *verifyFilter {
 	return &verifyFilter{
 		scanFilter: scanFilter{
-			extensionConfig:   newExtensionConfig(c),
-			stashPaths:        c.GetStashPaths(),
+			fileClassifier:    newFileClassifier(c),
 			generatedPath:     c.GetGeneratedPath(),
 			videoExcludeRegex: generateRegexps(c.GetExcludes()),
 			imageExcludeRegex: generateRegexps(c.GetImageExcludes()),
@@ -131,11 +130,11 @@ func (f *verifyFilter) shouldCleanFolder(path string, s *config.StashConfig) boo
 
 func (f *verifyFilter) shouldCleanFile(path string, info fs.FileInfo, stash *config.StashConfig) bool {
 	switch {
-	case info.IsDir() || fsutil.MatchExtension(path, f.zipExt):
+	case info.IsDir() || f.isZip(path):
 		return f.shouldCleanGallery(path, stash)
-	case useAsVideo(path):
+	case f.useAsVideo(path):
 		return f.shouldCleanVideoFile(path, stash)
-	case useAsImage(path):
+	case f.useAsImage(path):
 		return f.shouldCleanImage(path, stash)
 	default:
 		logger.Infof("File extension does not match any media extensions. Marking as missing: \"%s\"", path)
