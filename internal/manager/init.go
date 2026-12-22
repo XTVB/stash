@@ -87,7 +87,7 @@ func Initialize(cfg *config.Config, l *log.Logger) (*Manager, error) {
 
 		Paths: mgrPaths,
 
-		ImageThumbnailGenerateWaitGroup: sizedwaitgroup.New(1),
+		ImageThumbnailGenerateWaitGroup: sizedwaitgroup.New(imageParallelism(cfg)),
 
 		JobManager:      initJobManager(cfg),
 		ReadLockManager: fsutil.NewReadLockManager(),

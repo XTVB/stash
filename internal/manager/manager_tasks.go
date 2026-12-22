@@ -251,6 +251,7 @@ func (s *Manager) startGenerateJob(ctx context.Context, description string) *job
 	// shortcut: sized from parallelTasks on first use, so a later change needs a restart; make it resizable if that matters
 	s.generateSlotsOnce.Do(func() {
 		s.generateSlots = make(chan struct{}, s.Config.GetParallelTasksWithAutoDetection())
+		s.imageGenerateSlots = make(chan struct{}, imageParallelism(s.Config))
 	})
 
 	s.JobManager.Start(ctx, description, job.MakeJobExec(func(ctx context.Context, progress *job.Progress) error {

@@ -5,12 +5,13 @@ import (
 	"fmt"
 
 	"github.com/stashapp/stash/pkg/hash/imagephash"
+	"github.com/stashapp/stash/pkg/image"
 	"github.com/stashapp/stash/pkg/logger"
 	"github.com/stashapp/stash/pkg/models"
 )
 
 type GenerateImagePhashTask struct {
-	repository models.Repository
+	repository *models.Repository
 	File       *models.ImageFile
 	Overwrite  bool
 }
@@ -20,6 +21,12 @@ func (t *GenerateImagePhashTask) GetDescription() string {
 }
 
 func (t *GenerateImagePhashTask) Start(ctx context.Context) {
+	t.start(ctx, image.NewSource(t.File))
+}
+
+// start is Start with the contents of File, which may be shared with another
+// task.
+func (t *GenerateImagePhashTask) start(ctx context.Context, source *image.Source) {
 	if !t.required() {
 		return
 	}
@@ -41,7 +48,7 @@ func (t *GenerateImagePhashTask) Start(ctx context.Context) {
 	}
 
 	if !set {
-		generated, err := imagephash.Generate(instance.FFMpeg, t.File)
+		generated, err := imagephash.GenerateFromSource(instance.FFMpeg, source)
 		if err != nil {
 			logger.Errorf("Error generating phash for %q: %v", t.File.Path, err)
 			logErrorOutput(err)
@@ -53,12 +60,12 @@ func (t *GenerateImagePhashTask) Start(ctx context.Context) {
 
 	r := t.repository
 	if err := r.WithTxn(ctx, func(ctx context.Context) error {
-		t.File.Fingerprints = t.File.Fingerprints.AppendUnique(models.Fingerprint{
+		// set only the phash, rather than writing back the whole file as it
+		// was when the task was queued
+		return r.File.ModifyFingerprints(ctx, t.File.ID, []models.Fingerprint{{
 			Type:        models.FingerprintTypePhash,
 			Fingerprint: hash,
-		})
-
-		return r.File.Update(ctx, t.File)
+		}})
 	}); err != nil && ctx.Err() == nil {
 		logger.Errorf("Error setting phash: %v", err)
 	}

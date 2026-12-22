@@ -29,16 +29,20 @@ func (t *GenerateImageThumbnailTask) logStderr(err error) {
 }
 
 func (t *GenerateImageThumbnailTask) Start(ctx context.Context) {
+	if f := t.Image.Files.Primary(); f != nil {
+		t.start(image.NewSource(f))
+	}
+}
+
+// start is Start with the contents of the primary file, which may be shared
+// with another task.
+func (t *GenerateImageThumbnailTask) start(source *image.Source) {
 	if !t.required() {
 		return
 	}
 
 	thumbPath := GetInstance().Paths.Generated.GetThumbnailPath(t.Image.Checksum, models.DefaultGthumbWidth)
-	f := t.Image.Files.Primary()
-	if f == nil {
-		return
-	}
-	path := f.Base().Path
+	path := source.File.Base().Path
 
 	logger.Debugf("Generating thumbnail for %s", path)
 
@@ -52,7 +56,7 @@ func (t *GenerateImageThumbnailTask) Start(ctx context.Context) {
 	}
 
 	encoder := image.NewThumbnailEncoder(mgr.FFMpeg, mgr.FFProbe, clipPreviewOptions)
-	data, err := encoder.GetThumbnail(f, models.DefaultGthumbWidth)
+	data, err := encoder.GetSourceThumbnail(source, models.DefaultGthumbWidth)
 
 	if err != nil {
 		// don't log for animated images

@@ -868,14 +868,36 @@ func (g *imageGenerators) Generate(ctx context.Context, i *models.Image, f model
 	// we don't really need to since we already have the file
 	ii := *i
 	ii.Files = models.NewRelatedFiles([]models.File{f})
+	ii.Path = path
 
+	var thumbnail *GenerateImageThumbnailTask
 	if t.GenerateThumbnails != nil {
-		taskThumbnail := GenerateImageThumbnailTask{
+		thumbnail = &GenerateImageThumbnailTask{
 			Image:     ii,
 			Overwrite: overwrite,
 		}
+	}
 
-		g.generate(ctx, fmt.Sprintf("Generating thumbnail for %s", path), taskThumbnail.Start, *t.GenerateThumbnails)
+	// phashes are only generated for image files, not video files
+	var phash *GenerateImagePhashTask
+	if imageFile, ok := f.(*models.ImageFile); ok && t.GenerateImagePhashes != nil {
+		phash = &GenerateImagePhashTask{
+			repository: &GetInstance().Repository,
+			File:       imageFile,
+			Overwrite:  overwrite,
+		}
+	}
+
+	// do both at once where possible, so that the image is only decoded once
+	if thumbnail != nil && phash != nil && *t.GenerateThumbnails == *t.GenerateImagePhashes {
+		g.generateTask(ctx, &GenerateImageTask{Thumbnail: thumbnail, Phash: phash}, *t.GenerateThumbnails)
+	} else {
+		if thumbnail != nil {
+			g.generateTask(ctx, thumbnail, *t.GenerateThumbnails)
+		}
+		if phash != nil {
+			g.generateTask(ctx, phash, *t.GenerateImagePhashes)
+		}
 	}
 
 	// avoid adding a task if the file isn't a video file
@@ -893,24 +915,17 @@ func (g *imageGenerators) Generate(ctx context.Context, i *models.Image, f model
 		g.generate(ctx, fmt.Sprintf("Generating preview for %s", path), previewsFn, *t.GenerateClipPreviews)
 	}
 
-	if t.GenerateImagePhashes != nil {
-		phashFn := func(ctx context.Context) {
-			mgr := GetInstance()
-			// Only generate phash for image files, not video files
-			if imageFile, ok := f.(*models.ImageFile); ok {
-				taskPhash := GenerateImagePhashTask{
-					repository: mgr.Repository,
-					File:       imageFile,
-					Overwrite:  overwrite,
-				}
-				taskPhash.Start(ctx)
-			}
-		}
+	return nil
+}
 
-		g.generate(ctx, fmt.Sprintf("Generating phash for %s", path), phashFn, *t.GenerateImagePhashes)
+// generateTask is generate for a task that may be limited by imageParallelism.
+func (g *imageGenerators) generateTask(ctx context.Context, task Task, timing models.GenerateTiming) {
+	if timing != models.GenerateTimingSync && isImageFileTask(task) {
+		g.taskQueue.AddWithSlots(GetInstance().imageGenerateSlots, task.GetDescription(), task.Start)
+		return
 	}
 
-	return nil
+	g.generate(ctx, task.GetDescription(), task.Start, timing)
 }
 
 type sceneGenerators struct {

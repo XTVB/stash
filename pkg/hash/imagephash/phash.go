@@ -10,18 +10,25 @@ import (
 	"github.com/corona10/goimagehash"
 	"github.com/stashapp/stash/pkg/ffmpeg"
 	"github.com/stashapp/stash/pkg/ffmpeg/transcoder"
-	"github.com/stashapp/stash/pkg/file"
+	stashimage "github.com/stashapp/stash/pkg/image"
+	"github.com/stashapp/stash/pkg/image/resample"
 	"github.com/stashapp/stash/pkg/models"
 )
 
 // Generate computes a perceptual hash for an image file.
 func Generate(encoder *ffmpeg.FFMpeg, imageFile *models.ImageFile) (*uint64, error) {
-	img, err := loadImage(encoder, imageFile)
+	return GenerateFromSource(encoder, stashimage.NewSource(imageFile))
+}
+
+// GenerateFromSource computes a perceptual hash for an image that may already
+// have been read or decoded.
+func GenerateFromSource(encoder *ffmpeg.FFMpeg, src *stashimage.Source) (*uint64, error) {
+	img, err := loadImage(encoder, src)
 	if err != nil {
 		return nil, fmt.Errorf("loading image: %w", err)
 	}
 
-	hash, err := goimagehash.PerceptionHash(img)
+	hash, err := goimagehash.PerceptionHash(shrink(img))
 	if err != nil {
 		return nil, fmt.Errorf("computing phash from image: %w", err)
 	}
@@ -30,24 +37,34 @@ func Generate(encoder *ffmpeg.FFMpeg, imageFile *models.ImageFile) (*uint64, err
 	return &hashValue, nil
 }
 
-// loadImage loads an image from disk and decodes it.
-// Where Go has no built-in decoder for a specific format, ffmpeg is used to convert to BMP first.
-func loadImage(encoder *ffmpeg.FFMpeg, imageFile *models.ImageFile) (image.Image, error) {
-	// try to load with Go's built-in decoders first for better performance
-	reader, err := imageFile.Open(&file.OsFS{})
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
+// hashSize is the width and height that PerceptionHash resizes an image to.
+const hashSize = 64
 
-	img, _, err := image.Decode(reader)
+// shrink does the resize that PerceptionHash otherwise does itself, giving the
+// same pixels, and so the same hash, for less work. It leaves an image that it
+// can't resize for PerceptionHash.
+func shrink(img image.Image) image.Image {
+	if ycbcr, ok := img.(*image.YCbCr); ok {
+		if small, ok := resample.Bilinear(ycbcr, hashSize, hashSize); ok {
+			return small
+		}
+	}
+
+	return img
+}
+
+// loadImage decodes an image.
+// Where Go has no built-in decoder for a specific format, ffmpeg is used to convert to BMP first.
+func loadImage(encoder *ffmpeg.FFMpeg, src *stashimage.Source) (image.Image, error) {
+	// try to load with Go's built-in decoders first for better performance
+	img, err := src.Decode()
 	if errors.Is(err, image.ErrFormat) {
 		// try ffmpeg as a fallback for unsupported formats
 		// ffmpeg cannot read files inside zips
-		if imageFile.Base().ZipFileID != nil {
+		if src.File.Base().ZipFileID != nil {
 			return nil, fmt.Errorf("ffmpeg fallback unsupported for images in zip files")
 		}
-		return loadImageFFmpeg(encoder, imageFile.Path)
+		return loadImageFFmpeg(encoder, src.File.Base().Path)
 	}
 
 	if err != nil {

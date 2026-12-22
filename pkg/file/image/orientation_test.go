@@ -137,7 +137,7 @@ func TestReadJPEGOrientation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := readJPEGOrientation(bytes.NewReader(tt.data))
+			got, err := ReadJPEGOrientation(bytes.NewReader(tt.data))
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

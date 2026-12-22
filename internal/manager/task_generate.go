@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/remeh/sizedwaitgroup"
@@ -13,7 +14,9 @@ import (
 	"github.com/stashapp/stash/pkg/models"
 	"github.com/stashapp/stash/pkg/scene"
 	"github.com/stashapp/stash/pkg/scene/generate"
+	"github.com/stashapp/stash/pkg/sliceutil"
 	"github.com/stashapp/stash/pkg/sliceutil/stringslice"
+	"golang.org/x/sync/errgroup"
 )
 
 type GenerateMetadataInput struct {
@@ -196,12 +199,11 @@ func (j *GenerateJob) Execute(ctx context.Context, progress *job.Progress) error
 				if anyPerImageFlag {
 					if len(j.input.ImageIDs) > 0 {
 						images, err = r.Image.FindMany(ctx, imageIDs)
-						for _, i := range images {
-							if err := i.LoadFiles(ctx, r.Image); err != nil {
-								return err
-							}
-
-							j.queueImageJob(g, i, queue)
+						if err != nil {
+							return err
+						}
+						if err := j.queueImages(ctx, images, queue); err != nil {
+							return err
 						}
 					}
 
@@ -210,12 +212,8 @@ func (j *GenerateJob) Execute(ctx context.Context, progress *job.Progress) error
 						if err != nil {
 							return err
 						}
-						for _, img := range imgs {
-							if err := img.LoadFiles(ctx, r.Image); err != nil {
-								return err
-							}
-
-							j.queueImageJob(g, img, queue)
+						if err := j.queueImages(ctx, imgs, queue); err != nil {
+							return err
 						}
 					}
 				}
@@ -279,6 +277,7 @@ func (j *GenerateJob) Execute(ctx context.Context, progress *job.Progress) error
 	}()
 
 	wg := sizedwaitgroup.New(parallelTasks)
+	imageWg := sizedwaitgroup.New(imageParallelism(config))
 
 	// Start measuring how long the generate has taken. (consider moving this up)
 	start := time.Now()
@@ -299,18 +298,24 @@ func (j *GenerateJob) Execute(ctx context.Context, progress *job.Progress) error
 			continue
 		}
 
-		wg.Add()
+		taskWg := &wg
+		if isImageFileTask(f) {
+			taskWg = &imageWg
+		}
+
+		taskWg.Add()
 		// #1879 - need to make a copy of f - otherwise there is a race condition
 		// where f is changed when the goroutine runs
 		localTask := f
 		go progress.ExecuteTask(localTask.GetDescription(), func() {
 			localTask.Start(ctx)
-			wg.Done()
+			taskWg.Done()
 			progress.Increment()
 		})
 	}
 
 	wg.Wait()
+	imageWg.Wait()
 
 	if job.IsCancelled(ctx) {
 		logger.Info("Stopping due to user request")
@@ -326,7 +331,7 @@ func (j *GenerateJob) queueTasks(ctx context.Context, g *generate.Generator, pat
 	j.totals = totalsGenerate{}
 
 	j.queueScenesTasks(ctx, g, paths, queue)
-	j.queueImagesTasks(ctx, g, paths, queue)
+	j.queueImagesTasks(ctx, paths, queue)
 }
 
 func (j *GenerateJob) queueScenesTasks(ctx context.Context, g *generate.Generator, paths []string, queue chan<- Task) {
@@ -369,44 +374,113 @@ func (j *GenerateJob) queueScenesTasks(ctx context.Context, g *generate.Generato
 	}
 }
 
-func (j *GenerateJob) queueImagesTasks(ctx context.Context, g *generate.Generator, paths []string, queue chan<- Task) {
-	const batchSize = 1000
+// queueImagesBatchSize is the number of images to load the files of at once.
+const queueImagesBatchSize = 1000
 
-	findFilter := models.BatchFindFilter(batchSize)
-	imageFilter := image.FilterFromPaths(paths)
+func (j *GenerateJob) queueImagesTasks(ctx context.Context, paths []string, queue chan<- Task) {
+	if !j.input.ClipPreviews && !j.input.ImageThumbnails && !j.input.ImagePhashes {
+		return
+	}
+
+	// page by ID, as the cost of skipping to a page adds up in a large library
+	lastID := 0
+	imageFilter := &models.ImageFilterType{
+		ID: &models.IntCriterionInput{
+			Modifier: models.CriterionModifierGreaterThan,
+		},
+	}
+	if len(paths) > 0 {
+		imageFilter.And = image.FilterFromPaths(paths)
+	}
 
 	r := j.repository
 
-	for more := j.input.ClipPreviews || j.input.ImageThumbnails || j.input.ImagePhashes; more; {
+	for {
 		if job.IsCancelled(ctx) {
 			return
 		}
 
-		images, err := image.Query(ctx, r.Image, imageFilter, findFilter)
+		imageFilter.ID.Value = lastID
+		images, err := image.Query(ctx, r.Image, imageFilter, models.KeysetFindFilter(queueImagesBatchSize))
 		if err != nil {
 			logger.Errorf("Error encountered queuing files to scan: %s", err.Error())
 			return
 		}
 
-		for _, ss := range images {
-			if job.IsCancelled(ctx) {
-				return
-			}
-
-			if err := ss.LoadFiles(ctx, r.Image); err != nil {
-				logger.Errorf("Error encountered queuing files to scan: %s", err.Error())
-				return
-			}
-
-			j.queueImageJob(g, ss, queue)
+		if err := j.queueImages(ctx, images, queue); err != nil {
+			logger.Errorf("Error encountered queuing files to scan: %s", err.Error())
+			return
 		}
 
-		if len(images) != batchSize {
-			more = false
-		} else {
-			*findFilter.Page++
+		if len(images) != queueImagesBatchSize {
+			return
+		}
+		lastID = images[len(images)-1].ID
+	}
+}
+
+// queueImages queues the tasks for any number of images.
+func (j *GenerateJob) queueImages(ctx context.Context, images []*models.Image, queue chan<- Task) error {
+	for batch := range slices.Chunk(images, queueImagesBatchSize) {
+		if err := j.queueImageBatch(ctx, batch, queue); err != nil {
+			return err
 		}
 	}
+
+	return nil
+}
+
+func (j *GenerateJob) queueImageBatch(ctx context.Context, images []*models.Image, queue chan<- Task) error {
+	if err := loadImageFiles(ctx, j.repository, images); err != nil {
+		return err
+	}
+
+	// Finding what an image needs checks for its generated files, so do that
+	// for several at once. The tasks are still queued in order.
+	tasks := make([][]Task, len(images))
+	var wg errgroup.Group
+	wg.SetLimit(IOBoundParallelism(config.GetInstance()))
+	for i, ss := range images {
+		wg.Go(func() error {
+			tasks[i] = j.imageTasks(ss)
+			return nil
+		})
+	}
+	_ = wg.Wait()
+
+	for _, t := range tasks {
+		if job.IsCancelled(ctx) {
+			return nil
+		}
+
+		j.queueImageTasks(t, queue)
+	}
+
+	return nil
+}
+
+// loadImageFiles loads the files of all of the images at once.
+func loadImageFiles(ctx context.Context, r models.Repository, images []*models.Image) error {
+	ids := sliceutil.Map(images, func(i *models.Image) int { return i.ID })
+
+	imageFileIDs, err := r.Image.GetManyFileIDs(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("getting image file ids: %w", err)
+	}
+
+	files, err := r.File.Find(ctx, sliceutil.Flatten(imageFileIDs)...)
+	if err != nil {
+		return fmt.Errorf("getting image files: %w", err)
+	}
+
+	for i, ss := range images {
+		n := len(imageFileIDs[i])
+		// not nil for an image without files, as that would mean not loaded
+		ss.Files = models.NewRelatedFiles(append([]models.File{}, files[:n]...))
+		files = files[n:]
+	}
+
+	return nil
 }
 
 // SupportedGeneratedVideoCodecs returns the generated video codecs the configured ffmpeg can encode.
@@ -662,7 +736,32 @@ func (j *GenerateJob) queueGalleryContactSheetJob(galleryID int, imageIDs []int,
 	j.totals.tasks++
 }
 
-func (j *GenerateJob) queueImageJob(g *generate.Generator, image *models.Image, queue chan<- Task) {
+// queueImageTasks queues tasks from imageTasks, and adds them to the totals.
+func (j *GenerateJob) queueImageTasks(tasks []Task, queue chan<- Task) {
+	for _, task := range tasks {
+		switch task.(type) {
+		case *GenerateImageTask:
+			j.totals.imageThumbnails++
+			j.totals.imagePhashes++
+		case *GenerateImageThumbnailTask:
+			j.totals.imageThumbnails++
+		case *GenerateImagePhashTask:
+			j.totals.imagePhashes++
+		case *GenerateClipPreviewTask:
+			j.totals.clipPreviews++
+		}
+
+		j.totals.tasks++
+		queue <- task
+	}
+}
+
+// imageTasks returns the tasks that an image needs. It is safe to call from
+// several goroutines at once.
+func (j *GenerateJob) imageTasks(image *models.Image) []Task {
+	var ret []Task
+
+	var thumbnail *GenerateImageThumbnailTask
 	if j.input.ImageThumbnails {
 		task := &GenerateImageThumbnailTask{
 			Image:     *image,
@@ -670,9 +769,7 @@ func (j *GenerateJob) queueImageJob(g *generate.Generator, image *models.Image, 
 		}
 
 		if task.required() {
-			j.totals.imageThumbnails++
-			j.totals.tasks++
-			queue <- task
+			thumbnail = task
 		}
 	}
 
@@ -683,28 +780,41 @@ func (j *GenerateJob) queueImageJob(g *generate.Generator, image *models.Image, 
 		}
 
 		if task.required() {
-			j.totals.clipPreviews++
-			j.totals.tasks++
-			queue <- task
+			ret = append(ret, task)
 		}
 	}
 
 	if j.input.ImagePhashes {
 		// generate for all files in image
 		for _, f := range image.Files.List() {
-			if imageFile, ok := f.(*models.ImageFile); ok {
-				task := &GenerateImagePhashTask{
-					repository: j.repository,
-					File:       imageFile,
-					Overwrite:  j.overwrite,
-				}
+			imageFile, ok := f.(*models.ImageFile)
+			if !ok {
+				continue
+			}
 
-				if task.required() {
-					j.totals.imagePhashes++
-					j.totals.tasks++
-					queue <- task
-				}
+			task := &GenerateImagePhashTask{
+				repository: &j.repository,
+				File:       imageFile,
+				Overwrite:  j.overwrite,
+			}
+
+			if !task.required() {
+				continue
+			}
+
+			if thumbnail != nil && f == image.Files.Primary() {
+				// the thumbnail is of the same file, so do both at once
+				ret = append(ret, &GenerateImageTask{Thumbnail: thumbnail, Phash: task})
+				thumbnail = nil
+			} else {
+				ret = append(ret, task)
 			}
 		}
 	}
+
+	if thumbnail != nil {
+		ret = append(ret, thumbnail)
+	}
+
+	return ret
 }

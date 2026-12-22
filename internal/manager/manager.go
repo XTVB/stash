@@ -38,7 +38,7 @@ type Manager struct {
 	Logger *log.Logger
 
 	// ImageThumbnailGenerateWaitGroup is the global wait group image thumbnail generation
-	// It uses the parallel tasks setting from the configuration.
+	// It is sized from the parallel tasks setting at startup, so a later change needs a restart.
 	ImageThumbnailGenerateWaitGroup sizedwaitgroup.SizedWaitGroup
 
 	Paths *paths.Paths
@@ -71,9 +71,11 @@ type Manager struct {
 
 	scanSubs *subscriptionManager
 
-	// generateSlots caps the tasks running across all generate jobs started by scans
-	generateSlots     chan struct{}
-	generateSlotsOnce sync.Once
+	// generateSlots caps the tasks running across all generate jobs started by scans,
+	// other than those for image files, which imageGenerateSlots caps
+	generateSlots      chan struct{}
+	imageGenerateSlots chan struct{}
+	generateSlotsOnce  sync.Once
 
 	// fingerprintJobs holds the latest fingerprint submission job ID per stash-box endpoint
 	fingerprintJobs      map[string]int
@@ -127,8 +129,6 @@ func (s *Manager) RefreshConfig() {
 		if err := fsutil.EnsureDir(s.Paths.Generated.GalleryCovers); err != nil {
 			logger.Warnf("could not create gallery covers directory: %v", err)
 		}
-
-		s.ImageThumbnailGenerateWaitGroup.Size = cfg.GetParallelTasksWithAutoDetection()
 	}
 }
 

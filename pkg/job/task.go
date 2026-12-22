@@ -7,7 +7,8 @@ import (
 
 type taskExec struct {
 	task
-	fn func(ctx context.Context)
+	slots chan struct{}
+	fn    func(ctx context.Context)
 }
 
 type TaskQueue struct {
@@ -35,12 +36,20 @@ func NewTaskQueue(ctx context.Context, p *Progress, queueSize int, slots chan st
 }
 
 func (tq *TaskQueue) Add(description string, fn func(ctx context.Context)) {
+	tq.AddWithSlots(tq.slots, description, fn)
+}
+
+// AddWithSlots adds a task that holds a slot in slots while it runs, rather
+// than in those of the queue. Tasks are still started in the order that they
+// were added, so one that is waiting for a slot holds up those after it.
+func (tq *TaskQueue) AddWithSlots(slots chan struct{}, description string, fn func(ctx context.Context)) {
 	tq.p.AddTotal(1)
 	tq.tasks <- taskExec{
 		task: task{
 			description: description,
 		},
-		fn: fn,
+		slots: slots,
+		fn:    fn,
 	}
 }
 
@@ -65,14 +74,14 @@ func (tq *TaskQueue) executer(ctx context.Context) {
 		tt := task
 
 		select {
-		case tq.slots <- struct{}{}:
+		case tt.slots <- struct{}{}:
 		case <-ctx.Done():
 			continue
 		}
 
 		tq.wg.Add(1)
 		go func() {
-			defer func() { <-tq.slots }()
+			defer func() { <-tt.slots }()
 			defer tq.wg.Done()
 			defer tq.p.Increment()
 			tq.p.ExecuteTask(tt.description, func() {

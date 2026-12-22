@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/jpeg"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -12,8 +14,8 @@ import (
 
 	"github.com/stashapp/stash/pkg/ffmpeg"
 	"github.com/stashapp/stash/pkg/ffmpeg/transcoder"
-	"github.com/stashapp/stash/pkg/file"
 	"github.com/stashapp/stash/pkg/fsutil"
+	"github.com/stashapp/stash/pkg/image/resample"
 	"github.com/stashapp/stash/pkg/models"
 )
 
@@ -66,23 +68,23 @@ func NewThumbnailEncoder(ffmpegEncoder *ffmpeg.FFMpeg, ffProbe *ffmpeg.FFProbe, 
 // It returns nil and an error if an error occurs reading, decoding or encoding
 // the image, or if the image is not suitable for thumbnails.
 func (e *ThumbnailEncoder) GetThumbnail(f models.File, maxSize int) ([]byte, error) {
+	return e.GetSourceThumbnail(NewSource(f), maxSize)
+}
+
+// GetSourceThumbnail is GetThumbnail for an image that may already have been
+// read or decoded.
+func (e *ThumbnailEncoder) GetSourceThumbnail(src *Source, maxSize int) ([]byte, error) {
+	f := src.File
+
 	// Video-backed image clips can be large, so avoid buffering the whole file.
 	if _, ok := f.(*models.VideoFile); ok {
 		return e.ffmpegImageThumbnailPath(f.Base().Path, maxSize)
 	}
 
-	reader, err := f.Open(&file.OsFS{})
+	data, err := src.Data()
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
-
-	buf := new(bytes.Buffer)
-	if _, err := buf.ReadFrom(reader); err != nil {
-		return nil, err
-	}
-
-	data := buf.Bytes()
 
 	format := ""
 	if imageFile, ok := f.(*models.ImageFile); ok {
@@ -113,6 +115,14 @@ func (e *ThumbnailEncoder) GetThumbnail(f models.File, maxSize int) ([]byte, err
 		}
 	}
 
+	// Most images are ordinary JPEGs. Starting a process for each takes longer
+	// than making the thumbnail does, so make it here.
+	if thumb, ok := jpegThumbnail(src, maxSize); ok {
+		return thumb, nil
+	}
+
+	buf := bytes.NewBuffer(data)
+
 	// vips has issues loading files from stdin on Windows
 	if e.vips != nil {
 		if runtime.GOOS == "windows" && f.Base().ZipFileID == nil {
@@ -123,6 +133,40 @@ func (e *ThumbnailEncoder) GetThumbnail(f models.File, maxSize int) ([]byte, err
 		}
 	}
 	return e.ffmpegImageThumbnail(buf, maxSize)
+}
+
+// jpegThumbnailQuality is the same as is used for vips.
+const jpegThumbnailQuality = 70
+
+// jpegThumbnail makes a thumbnail in this process, on this goroutine. It
+// returns false for an image that must be left to vips or ffmpeg: one that
+// isn't an ordinary JPEG, that is damaged, or that already fits within maxSize.
+//
+// As with vips and ffmpeg, any colour profile is dropped without being
+// applied.
+func jpegThumbnail(src *Source, maxSize int) ([]byte, bool) {
+	img, orientation, ok := src.largeJPEG(maxSize)
+	if !ok {
+		return nil, false
+	}
+
+	w, h := img.Rect.Dx(), img.Rect.Dy()
+	scale := float64(maxSize) / float64(max(w, h))
+	thumb, ok := resample.Lanczos(img,
+		max(int(math.Round(float64(w)*scale)), 1),
+		max(int(math.Round(float64(h)*scale)), 1),
+		orientation,
+	)
+	if !ok {
+		return nil, false
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, thumb, &jpeg.Options{Quality: jpegThumbnailQuality}); err != nil {
+		return nil, false
+	}
+
+	return buf.Bytes(), true
 }
 
 // GetPreview returns the preview clip of the provided image clip resized to

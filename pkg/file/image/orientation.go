@@ -33,7 +33,7 @@ func areDimensionsFlipped(fs models.FS, path string) (bool, error) {
 	}
 	defer r.Close()
 
-	o, err := readJPEGOrientation(r)
+	o, err := ReadJPEGOrientation(r)
 	if err != nil {
 		return false, err
 	}
@@ -53,14 +53,14 @@ const (
 
 var exifHeader = []byte("Exif\x00\x00")
 
-// readJPEGOrientation returns the EXIF orientation value (1-8) of a JPEG image,
+// ReadJPEGOrientation returns the EXIF orientation value (1-8) of a JPEG image,
 // or 0 if the image is not a JPEG or carries no orientation tag.
 //
 // Only the orientation tag in IFD0 is read. Malformed entries elsewhere in the
 // EXIF data are ignored, matching how browsers apply orientation. Stricter
 // parsers reject the whole EXIF block on a single bad tag, which leaves the
 // stored dimensions disagreeing with what the browser renders.
-func readJPEGOrientation(r io.Reader) (int, error) {
+func ReadJPEGOrientation(r io.Reader) (int, error) {
 	br := bufio.NewReader(r)
 
 	var soi [2]byte
